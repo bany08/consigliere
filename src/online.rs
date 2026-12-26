@@ -121,10 +121,9 @@ pub fn first_year(artist: &str, title: &str, known: Option<u32>) -> Result<Optio
     let mut best = None;
     let mut seen = Years::new();
     for _ in 0..6 {
-        let query = match best.or(known) {
-            Some(y) => format!("{query} AND firstreleasedate:[1880 TO {}]", y.saturating_sub(1)),
-            None => query.clone(),
-        };
+        // Without any limit in time the server refused the question again and again.
+        let until = best.or(known).map_or(2100, |y| y.saturating_sub(1));
+        let query = format!("{query} AND firstreleasedate:[1880 TO {until}]");
         let v = get(&format!("{SERVER}/recording/"), &[("query", &query), ("limit", "25"), ("fmt", "json")])?;
         collect_years(&v, &artist, &title, &mut seen);
         let Some(y) = earliest(&seen).filter(|y| best.or(known).is_none_or(|b| *y < b)) else { break };
@@ -135,6 +134,61 @@ pub fn first_year(artist: &str, title: &str, known: Option<u32>) -> Result<Optio
         }
     }
     Ok(best)
+}
+
+/// The broad style of an artist, from the styles people voted for at the server.
+pub fn genre(artist: &str) -> Result<Option<&'static str>> {
+    let artist = main_artist(artist);
+    if letters(&artist).is_empty() {
+        return Ok(None);
+    }
+    let v = get(&format!("{SERVER}/artist/"), &[("query", &format!("artist:{}", quoted(&artist))), ("limit", "5"), ("fmt", "json")])?;
+    Ok(artist_genre(&v, &artist))
+}
+
+/// Broad styles and what belongs to them. The first match counts, so "pop punk" is punk and "synth-pop" is pop.
+const GENRES: [(&str, &str); 20] = [
+    ("Hip-Hop", r"hip.?hop|\brap\b|\btrap\b"),
+    ("Schlager", "schlager"),
+    ("Metal", "metal"),
+    ("Punk", "punk"),
+    ("Disco", "disco"),
+    ("Latin", r"latin|reggaeton|salsa|bossa|samba|bachata"),
+    ("Reggae", r"reggae|\bska\b|dancehall"),
+    ("Jazz", r"jazz|swing|bebop"),
+    ("R&B", r"r&b|\brnb\b|rhythm and blues"),
+    ("Soul", r"soul|motown"),
+    ("Funk", "funk"),
+    ("Blues", "blues"),
+    ("Country", r"country|bluegrass|americana"),
+    ("Soundtrack", r"soundtrack|film score|musical"),
+    ("Classical", r"classical|baroque|opera|symphon"),
+    ("Pop", "pop"),
+    ("Electronic", r"electro|techno|house|trance|\bedm\b|\bdance\b|eurodance|ambient|drum and bass"),
+    ("Folk", "folk"),
+    ("Rock", r"rock|grunge|new wave|shoegaze"),
+    ("World", r"\bworld\b|celtic"),
+];
+
+fn broad_genre(style: &str) -> Option<&'static str> {
+    static ALL: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| GENRES.iter().map(|(name, r)| (*name, Regex::new(&format!("(?i){r}")).expect("fixed pattern"))).collect());
+    // This one stands for a department of the server and is given to nearly everybody.
+    if style == "classic pop and rock" {
+        return None;
+    }
+    ALL.iter().find(|(_, r)| r.is_match(style)).map(|(name, _)| *name)
+}
+
+fn artist_genre(v: &Value, artist: &str) -> Option<&'static str> {
+    let wanted = letters(artist);
+    let found = list(&v["artists"]).iter().find(|a| letters(&s(&a["name"])) == wanted || list(&a["aliases"]).iter().any(|x| letters(&s(&x["name"])) == wanted))?;
+    let mut votes: BTreeMap<&'static str, i64> = BTreeMap::new();
+    for t in list(&found["tags"]) {
+        if let Some(g) = broad_genre(&s(&t["name"])) {
+            *votes.entry(g).or_default() += t["count"].as_i64().unwrap_or(0);
+        }
+    }
+    votes.into_iter().filter(|(_, n)| *n > 0).max_by_key(|(_, n)| *n).map(|(g, _)| g)
 }
 
 /// Letters and digits only, so that spelling and punctuation matter less.
@@ -357,6 +411,37 @@ mod tests {
         assert_eq!(years(&dated(3), "Band"), Some(1996));
     }
 
+    #[test]
+    fn styles_become_broad_genres() {
+        for (style, genre) in [
+            ("hip hop", Some("Hip-Hop")), ("pop rap", Some("Hip-Hop")), ("europop", Some("Pop")), ("synth-pop", Some("Pop")), ("pop punk", Some("Punk")),
+            ("hard rock", Some("Rock")), ("italo-disco", Some("Disco")), ("reggaeton", Some("Latin")), ("deep house", Some("Electronic")),
+            ("british", None), ("classic pop and rock", None), ("80s", None), ("alaska", None),
+        ] {
+            assert_eq!(broad_genre(style), genre, "{style}");
+        }
+        let v = json!({"artists": [
+            {"name": "Andere", "tags": [{"name": "jazz", "count": 50}]},
+            {"name": "The Band", "tags": [{"name": "rock", "count": 4}, {"name": "hard rock", "count": 3}, {"name": "pop", "count": 6}, {"name": "british", "count": 20}]}
+        ]});
+        assert_eq!(artist_genre(&v, "Band"), Some("Rock"));
+        assert_eq!(artist_genre(&v, "Niemand"), None);
+    }
+
+    /// Asks the real server, see below.
+    #[test]
+    #[ignore]
+    fn live_genres() {
+        let mut wrong = 0;
+        for (artist, want) in [("ABBA", "Pop"), ("Queen", "Rock"), ("Bob Marley & The Wailers", "Reggae"), ("Metallica", "Metal")] {
+            let g = genre(artist);
+            let good = matches!(&g, Ok(Some(g)) if *g == want);
+            println!("{} {artist}: {g:?}, expected {want}", if good { "ok   " } else { "WRONG" });
+            wrong += u32::from(!good);
+        }
+        assert_eq!(wrong, 0);
+    }
+
     /// Asks the real server, see below.
     #[test]
     #[ignore]
@@ -365,6 +450,7 @@ mod tests {
         for (artist, title, known, years) in [
             ("Queen", "Bohemian Rhapsody (Remastered 2011)", Some(2011), Some(1975..=1975)),
             ("ABBA", "Dancing Queen", None, Some(1976..=1976)),
+            ("Survivor", "Eye of the Tiger", None, Some(1982..=1982)),
             ("a-ha", "Take On Me", Some(2004), Some(1984..=1985)),
             ("The Beatles", "Hey Jude", Some(2000), Some(1968..=1968)),
             ("Céline Dion", "My Heart Will Go On", Some(1997), None),

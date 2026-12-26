@@ -146,21 +146,29 @@ pub fn make(j: &Job, ws: &WriteSettings) -> Result<PathBuf> {
 fn heads() -> [Vec<String>; 2] {
     let film = &fields::FIELDS[fields::FILM];
     [
-        ["Nr", "Dateiname", "Titel", "Künstler", "Jahr", film.de].map(str::to_string).to_vec(),
-        ["No", "Filename", "Title", "Artist", "Year", film.en].map(str::to_string).to_vec(),
+        ["Nr", "Dateiname", "Titel", "Künstler", "Jahr", film.de, "Genre"].map(str::to_string).to_vec(),
+        ["No", "Filename", "Title", "Artist", "Year", film.en, "Genre"].map(str::to_string).to_vec(),
     ]
 }
 
-/// The list of this folder, if it is one of ours and still has its columns.
-fn own_list(path: &Path) -> Option<String> {
+/// The lines of the list in this folder, if it is one of ours and still has its columns.
+fn own_list(path: &Path) -> Option<Vec<Vec<String>>> {
     let text = String::from_utf8(std::fs::read(path).ok()?).ok()?;
-    let head = crate::lists::read_csv(text.lines().next()?, ';', '"').into_iter().next()?;
-    heads().contains(&head).then_some(text)
+    let mut rows = crate::lists::read_csv(&text, ';', '"');
+    let head = if rows.is_empty() { return None } else { rows.remove(0) };
+    let heads = heads();
+    // The first lists had no genre yet.
+    if heads.iter().any(|h| h[..6] == head[..]) {
+        rows.iter_mut().for_each(|r| r.resize(7, String::new()));
+    } else if !heads.contains(&head) {
+        return None;
+    }
+    Some(rows)
 }
 
 /// The number after the highest one used in this folder, so that a second round goes on counting.
 pub fn next_number(folder: &Path) -> u32 {
-    let listed = own_list(&folder.join(LIST)).map(|t| crate::lists::read_csv(&t, ';', '"')).unwrap_or_default();
+    let listed = own_list(&folder.join(LIST)).unwrap_or_default();
     let listed = listed.into_iter().filter_map(|r| r.first()?.parse::<u32>().ok());
     let files = std::fs::read_dir(folder).into_iter().flatten().flatten().filter(|e| tags::is_audio(&e.path())).filter_map(|e| {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -175,17 +183,12 @@ pub fn next_number(folder: &Path) -> u32 {
 pub fn add_to_list(folder: &Path, rows: &[Vec<String>]) -> Result<PathBuf> {
     let path = folder.join(LIST);
     let head = &heads()[usize::from(tr("de", "en") == "en")];
-    let new = crate::lists::csv(head, rows, ';', '"');
-    let (path, text) = match own_list(&path) {
-        Some(mut old) => {
-            if !old.ends_with('\n') {
-                old += "\r\n";
-            }
-            let lines = new.split_once("\r\n").map_or("", |(_, l)| l);
-            (path, old + lines)
-        }
-        None => (convert::free_name(folder, "Kartenliste", "csv"), format!("\u{feff}{new}")),
+    let (path, mut all) = match own_list(&path) {
+        Some(old) => (path, old),
+        None => (convert::free_name(folder, "Kartenliste", "csv"), Vec::new()),
     };
+    all.extend_from_slice(rows);
+    let text = format!("\u{feff}{}", crate::lists::csv(head, &all, ';', '"'));
     crate::library::write_safely(&path, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -269,7 +272,7 @@ mod tests {
     fn list_grows_and_foreign_files_stay() {
         let dir = std::env::temp_dir().join(format!("consigliere-cards-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let row = |n: &str| [n, "a.mp3", "Titel; mit Zeichen", "Ä", "1999", ""].map(str::to_string).to_vec();
+        let row = |n: &str| [n, "a.mp3", "Titel; mit Zeichen", "Ä", "1999", "", "Pop"].map(str::to_string).to_vec();
         assert_eq!(next_number(&dir), 1);
         add_to_list(&dir, &[row("001"), row("002")]).unwrap();
         assert_eq!(next_number(&dir), 3);
@@ -279,6 +282,11 @@ mod tests {
         std::fs::write(dir.join("010 - x.mp3"), "").unwrap();
         std::fs::write(dir.join("1999 - x.mp3"), "").unwrap();
         assert_eq!(next_number(&dir), 11);
+
+        // A list from before there was a genre gets the new column.
+        std::fs::write(dir.join(LIST), "\u{feff}Nr;Dateiname;Titel;Künstler;Jahr;Film/Serie\r\n004;b.mp3;T;K;1980;\r\n").unwrap();
+        let all = crate::lists::read_csv(&std::fs::read_to_string(add_to_list(&dir, &[row("005")]).unwrap()).unwrap(), ';', '"');
+        assert_eq!((all[0][6].as_str(), all[1].join("|").as_str(), &all[2]), ("Genre", "004|b.mp3|T|K|1980||", &row("005")));
 
         std::fs::write(dir.join(LIST), "etwas anderes").unwrap();
         assert!(add_to_list(&dir, &[row("001")]).unwrap().ends_with("Kartenliste (2).csv"));

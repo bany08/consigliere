@@ -69,12 +69,12 @@ impl App {
                     }
                     ui.separator();
                     let hint = tr(
-                        "Fragt MusicBrainz, wann die angekreuzten Lieder zuerst erschienen sind. Gesendet werden Künstler und Titel; je Lied dauert es ein bis drei Sekunden.\nFrühere Jahre werden übernommen und blau gezeigt, die Dateien bleiben vorerst unverändert.",
-                        "Asks MusicBrainz when the checked songs were first released. Artist and title are sent; each song takes one to three seconds.\nEarlier years are taken over and shown in blue, the files stay unchanged for now.",
+                        "Fragt MusicBrainz, wann die angekreuzten Lieder zuerst erschienen sind und zu welcher Richtung der Künstler gehört. Gesendet werden Künstler und Titel; je Lied dauert es ein paar Sekunden, bei überlastetem Dienst länger.\nFrühere Jahre und fehlende Genres werden übernommen und blau gezeigt, die Dateien bleiben vorerst unverändert.",
+                        "Asks MusicBrainz when the checked songs were first released and which style the artist belongs to. Artist and title are sent; each song takes a few seconds, more if the service is busy.\nEarlier years and missing genres are taken over and shown in blue, the files stay unchanged for now.",
                     );
-                    let button = egui::Button::new(tr("🌐 Jahre suchen", "🌐 Find years"));
+                    let button = egui::Button::new(tr("🌐 Jahre und Genres suchen", "🌐 Find years and genres"));
                     if ui.add_enabled(!chosen.is_empty(), button).on_hover_text(hint).on_disabled_hover_text(tr("Erst Lieder ankreuzen", "First check some songs")).clicked() {
-                        self.find_first_years(&ctx);
+                        self.find_details(&ctx);
                     }
                     let hint = tr("Füllt leere Film-Felder aus Alben wie „Name (Original Soundtrack)“", "Fills empty film fields from albums such as \"Name (Original Soundtrack)\"");
                     if ui.button(tr("Filme am Album erkennen", "Recognise films by album")).on_hover_text(hint).clicked() {
@@ -174,8 +174,8 @@ impl App {
             ui.checkbox(&mut o.tags, tr("in die Ausschnitte schreiben", "write into the excerpts"))
                 .on_hover_text(tr("Titel, Künstler, Jahr, Film und Bild. Ein Abspielgerät kann sie anzeigen.", "Title, artist, year, film and picture. A player may show them."));
             ui.checkbox(&mut o.list, tr("Kartenliste dazulegen", "Add a card list")).on_hover_text(tr(
-                "Tabelle „Kartenliste.csv“ mit Nummer, Datei, Titel, Künstler, Jahr und Film. Weitere Ausschnitte werden angehängt.",
-                "Table \"Kartenliste.csv\" with number, file, title, artist, year and film. Further excerpts are added to it.",
+                "Tabelle „Kartenliste.csv“ mit Nummer, Datei, Titel, Künstler, Jahr, Film und Genre. Weitere Ausschnitte werden angehängt.",
+                "Table \"Kartenliste.csv\" with number, file, title, artist, year, film and genre. Further excerpts are added to it.",
             ));
             ui.add_space(8.0);
             if ui.add_enabled(o.folder.is_dir(), egui::Button::new(tr("Zielordner öffnen", "Open target folder"))).clicked() {
@@ -218,11 +218,11 @@ impl App {
                 .auto_shrink(false)
                 .column(Width::exact(28.0))
                 .column(Width::exact(30.0));
-            for w in [50.0, 48.0, 160.0, 130.0, 56.0, 130.0, 170.0] {
+            for w in [50.0, 48.0, 150.0, 120.0, 50.0, 110.0, 84.0, 150.0] {
                 t = t.column(Width::initial(w).at_least(34.0).resizable(true).clip(true));
             }
             t.header(21.0, |mut h| {
-                for name in ["", "", tr("Beginn", "Start"), tr("Dauer", "Duration"), tr("Titel", "Title"), tr("Künstler", "Artist"), tr("Jahr", "Year"), tr("Film/Serie", "Film/series"), tr("Datei / Ergebnis", "File / result")] {
+                for name in ["", "", tr("Beginn", "Start"), tr("Dauer", "Duration"), tr("Titel", "Title"), tr("Künstler", "Artist"), tr("Jahr", "Year"), tr("Film/Serie", "Film/series"), "Genre", tr("Datei / Ergebnis", "File / result")] {
                     h.col(|ui| header(ui, name));
                 }
             })
@@ -265,10 +265,10 @@ impl App {
                     });
                     let year = row.year_field();
                     let no_year = row.year().is_empty();
-                    for f in [fields::TITLE, fields::ARTIST, year, fields::FILM] {
+                    for f in [fields::TITLE, fields::ARTIST, year, fields::FILM, fields::GENRE] {
                         line.col(|ui| {
                             let changed = row.values[f] != row.data.values[f];
-                            let missing = mark.on && f != fields::FILM && (row.values[f].trim().is_empty() || f == year && no_year);
+                            let missing = mark.on && f != fields::FILM && f != fields::GENRE && (row.values[f].trim().is_empty() || f == year && no_year);
                             fill(ui, if missing { colors::tint(0xe0453a) } else { back });
                             if input(ui, &mut row.values[f], missing, changed) {
                                 row.result = None;

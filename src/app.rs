@@ -86,6 +86,11 @@ impl Row {
         clip::year(&self.values[self.year_field()]).unwrap_or_default()
     }
 
+    /// No genre, or one that says nothing.
+    pub fn genre_missing(&self) -> bool {
+        matches!(self.values[fields::GENRE].trim().to_lowercase().as_str(), "" | "other" | "unknown" | "sonstige" | "sonstiges" | "unbekannt")
+    }
+
     /// Takes the year of the first release if it is earlier than the known one.
     /// "Year" keeps the date of the album; the earlier one goes to "Original year".
     pub fn take_first_year(&mut self, found: u32) -> bool {
@@ -134,6 +139,7 @@ pub enum Msg {
     Status(String),
     /// Song and the year of its first release.
     FirstYear(PathBuf, u32),
+    Genre(PathBuf, &'static str),
     Scanned(Vec<FileData>),
     Updated(usize, Result<Box<FileData>, String>, Option<(PathBuf, PathBuf)>),
     Duplicates(Vec<FileData>, Vec<Vec<usize>>),
@@ -1539,47 +1545,69 @@ impl App {
         self.status = format!("{n} {}", tr("Filme oder Serien am Albumnamen erkannt, bitte prüfen", "films or series recognised by the album name, please check"));
     }
 
-    /// Looks up when the checked songs were first released. Nothing is written to the files yet.
-    pub fn find_first_years(&mut self, ctx: &egui::Context) {
+    /// Looks up when the checked songs were first released, and genres that are missing.
+    /// Nothing is written to the files yet.
+    pub fn find_details(&mut self, ctx: &egui::Context) {
         if self.busy() {
             return;
         }
         self.player = None;
-        let work: Vec<(PathBuf, String, String, Option<u32>)> = self
+        let work: Vec<(PathBuf, String, String, Option<u32>, bool)> = self
             .rows
             .iter()
             .filter(|r| self.clip_on(r))
-            .map(|r| (r.data.path.clone(), r.values[fields::ARTIST].clone(), r.values[fields::TITLE].clone(), r.year().parse().ok()))
+            .map(|r| (r.data.path.clone(), r.values[fields::ARTIST].clone(), r.values[fields::TITLE].clone(), r.year().parse().ok(), r.genre_missing()))
             .collect();
-        self.job = Some(start(ctx, tr("Erscheinungsjahre suchen", "Looking up first releases"), move |w| {
+        self.job = Some(start(ctx, tr("Jahre und Genres suchen", "Looking up years and genres"), move |w| {
             let total = work.len();
             let mut known: HashMap<(String, String, Option<u32>), Option<u32>> = HashMap::new();
-            let (mut checked, mut better, mut unknown) = (0, 0, 0);
+            let mut genres: HashMap<String, Option<&'static str>> = HashMap::new();
+            let (mut checked, mut better, mut unknown, mut styled) = (0, 0, 0, 0);
             let (mut failed, mut in_a_row) = (0, 0);
             let mut trouble = None;
-            for (n, (path, artist, title, now)) in work.into_iter().enumerate() {
+            for (n, (path, artist, title, now, no_genre)) in work.into_iter().enumerate() {
                 if !w.step(n, total) {
                     break;
                 }
                 let now = now.filter(|y| (1880..=2100).contains(y));
                 let key = (artist.clone(), title.clone(), now);
-                let found = match known.get(&key) {
-                    Some(y) => *y,
-                    None => match online::first_year(&artist, &title, now) {
-                        Ok(y) => y,
-                        Err(e) => {
-                            failed += 1;
-                            in_a_row += 1;
-                            let name = path.file_name().unwrap_or_default().to_string_lossy();
-                            w.send(Msg::Note(format!("{name}: {e}")));
-                            if in_a_row == 3 {
-                                // The server cannot be reached; every further song would fail as well.
-                                trouble = Some(e);
-                                break;
-                            }
-                            continue;
+                let genre = if !no_genre {
+                    Ok(None)
+                } else if let Some(g) = genres.get(&artist) {
+                    Ok(*g)
+                } else {
+                    online::genre(&artist).inspect(|g| {
+                        genres.insert(artist.clone(), *g);
+                    })
+                };
+                if let Ok(Some(g)) = genre {
+                    styled += 1;
+                    w.send(Msg::Genre(path.clone(), g));
+                }
+                let year = match known.get(&key) {
+                    Some(y) => Ok(*y),
+                    None => online::first_year(&artist, &title, now),
+                };
+                let found = match (year, genre) {
+                    (Ok(y), Ok(_)) => y,
+                    (year, genre) => {
+                        // What did arrive is still used.
+                        if let Ok(Some(y)) = year {
+                            better += 1;
+                            w.send(Msg::FirstYear(path.clone(), y));
                         }
-                    },
+                        failed += 1;
+                        let e = year.err().or(genre.err()).unwrap_or_default();
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        w.send(Msg::Note(format!("{name}: {e}")));
+                        in_a_row += 1;
+                        if in_a_row == 3 {
+                            // The server cannot be reached; every further song would fail as well.
+                            trouble = Some(e);
+                            break;
+                        }
+                        continue;
+                    }
                 };
                 in_a_row = 0;
                 known.insert(key, found);
@@ -1599,10 +1627,11 @@ impl App {
                 }
             }
             let mut text = format!(
-                "{checked} {} {total} {}, {better} {}, {unknown} {}",
+                "{checked} {} {total} {}, {better} {}, {styled} {}, {unknown} {}",
                 tr("von", "of"),
                 tr("Liedern geprüft", "songs checked"),
                 tr("Jahre ergänzt oder berichtigt", "years added or corrected"),
+                tr("Genres ergänzt", "genres added"),
                 tr("weiter ohne Jahr", "still without a year"),
             );
             if failed > 0 {
@@ -1684,7 +1713,7 @@ impl App {
                 });
                 if let Ok(p) = &result {
                     let file = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    cards.push(vec![format!("{number:03}"), file, x.values[fields::TITLE].clone(), x.values[fields::ARTIST].clone(), x.year, x.values[fields::FILM].clone()]);
+                    cards.push(vec![format!("{number:03}"), file, x.values[fields::TITLE].clone(), x.values[fields::ARTIST].clone(), x.year, x.values[fields::FILM].clone(), x.values[fields::GENRE].clone()]);
                     number += 1;
                 }
                 w.send(Msg::Clipped(x.path, result));
@@ -1856,6 +1885,12 @@ impl App {
                 self.clips.entry(p).or_default().result = Some(r);
             }
             Msg::Status(t) => self.status = t,
+            Msg::Genre(p, genre) => {
+                if let Some(row) = self.rows.iter_mut().find(|r| r.data.path == p) {
+                    row.values[fields::GENRE] = genre.into();
+                    row.result = None;
+                }
+            }
             Msg::FirstYear(p, year) => {
                 let Some(row) = self.rows.iter_mut().find(|r| r.data.path == p) else { return };
                 let before = row.year().to_string();
@@ -2096,6 +2131,9 @@ mod tests {
             r.values[fields::ARTIST] = "Ä".into();
             r.values[fields::ALBUM] = "Probe (Original Motion Picture Soundtrack)".into();
             r.values[fields::YEAR] = "2004".into();
+            assert!(r.genre_missing());
+            r.values[fields::GENRE] = "Pop".into();
+            assert!(!r.genre_missing());
         }
         a.films_from_albums();
         let long = a.rows.iter().position(|r| r.data.path == song).unwrap();
@@ -2134,7 +2172,7 @@ mod tests {
         assert!(!["Größe", "Probe", "1987"].iter().any(|x| seen.contains(x)), "{seen}");
         let list = crate::lists::read_csv(&std::fs::read_to_string(out.join(clip::LIST)).unwrap(), ';', '"');
         assert_eq!(list.len(), a.rows.len() + 2);
-        assert_eq!(list.last().unwrap()[2..], ["Größe?", "Ä", "1987", "Probe"]);
+        assert_eq!(list.last().unwrap()[2..], ["Größe?", "Ä", "1987", "Probe", "Pop"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
