@@ -37,6 +37,9 @@ WavPack und TTA.
 
 - **Alte Tags in MP3 und AAC:** Vorhandene ID3v1- und APEv2-Tags bleiben auf demselben Stand wie ID3v2. Auf Wunsch
   werden sie beim Speichern entfernt; Angaben, die nur dort stehen, und ReplayGain-Werte kommen vorher in ID3v2.
+- **Widersprüche:** Bei MP3 und AAC zählt zuerst ID3v2, dann APEv2, dann ID3v1. Unter **Tags bearbeiten → Vergleich**
+  stehen alle Tags einer Datei nebeneinander, Abweichungen sind rot. Ein Klick wählt den Wert, der beim Speichern in alle
+  vorhandenen Tags kommt.
 - **Titelbilder** werden als JPEG (baseline) mit höchstens 1000 × 1000 Bildpunkten eingebettet. Andere Bilder in der
   Datei bleiben erhalten. Auf Wunsch kommt zusätzlich `cover.jpg` in den Ordner, sofern er nur ein Album enthält.
 - **Unbekannte Einträge** anderer Programme bleiben erhalten.

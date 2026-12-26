@@ -51,8 +51,17 @@ impl PicChange {
     }
 }
 
+/// A value chosen in the comparison of the tags.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Pick {
+    Field(usize),
+    User(String),
+}
+
 pub struct Row {
     pub data: FileData,
+    /// Chosen in the comparison; written to all tags, even if the list shows no change.
+    pub picked: Vec<Pick>,
     pub values: Vec<String>,
     pub user: Vec<(String, String)>,
     pub pics: Option<PicChange>,
@@ -65,23 +74,24 @@ pub struct Row {
 
 impl Row {
     pub fn new(data: FileData) -> Self {
-        Row { values: data.values.clone(), user: data.user.clone(), pics: None, name: None, skip: false, counter: String::new(), result: None, data }
+        Row { values: data.values.clone(), user: data.user.clone(), pics: None, name: None, skip: false, counter: String::new(), result: None, picked: Vec::new(), data }
     }
 
     pub fn tags_changed(&self) -> bool {
-        self.pics.is_some() || self.values != self.data.values || self.user != self.data.user
+        self.pics.is_some() || !self.picked.is_empty() || self.values != self.data.values || self.user != self.data.user
     }
 
     fn changes(&self) -> Result<Changes, String> {
         let mut user: Vec<(String, String)> =
             self.data.user.iter().filter(|(k, _)| !self.user.iter().any(|(n, _)| n.eq_ignore_ascii_case(k))).map(|(k, _)| (k.clone(), String::new())).collect();
-        user.extend(self.user.iter().filter(|u| !self.data.user.contains(u)).cloned());
+        let picked = |k: &str| self.picked.iter().any(|p| matches!(p, Pick::User(x) if x.eq_ignore_ascii_case(k)));
+        user.extend(self.user.iter().filter(|u| !self.data.user.contains(u) || picked(&u.0)).cloned());
         let pictures = match &self.pics {
             None => None,
             Some(c) => Some(c.pictures(&self.data.path)?),
         };
         Ok(Changes {
-            fields: self.values.iter().enumerate().filter(|(i, v)| **v != self.data.values[*i]).map(|(i, v)| (i, v.clone())).collect(),
+            fields: self.values.iter().enumerate().filter(|(i, v)| **v != self.data.values[*i] || self.picked.contains(&Pick::Field(*i))).map(|(i, v)| (i, v.clone())).collect(),
             user,
             pictures,
         })
@@ -104,6 +114,16 @@ impl Row {
         }
         for (k, new) in self.user.iter().filter(|(k, _)| !self.data.user.iter().any(|(o, _)| o == k)) {
             add(k, "", new);
+        }
+        for p in &self.picked {
+            let (name, old, new) = match p {
+                Pick::Field(i) => (fields::FIELDS[*i].name(), self.data.values[*i].clone(), self.values[*i].clone()),
+                Pick::User(k) => (k.as_str(), value(&self.data.user, k), value(&self.user, k)),
+            };
+            // Changed values are listed above.
+            if old == new {
+                add(name, tr("in den Tags verschieden", "differs between the tags"), &new);
+            }
         }
         if let Some(p) = &self.pics {
             let new = match p {
@@ -368,7 +388,70 @@ pub struct TagEditor {
     pub pics: Vec<Pic>,
     pub pics_changed: bool,
     pub people: Vec<(String, String)>,
+    /// All tags of the file, for the comparison.
+    pub sides: Vec<tags::Side>,
+    pub picked: Vec<Pick>,
+    pub only_different: bool,
     pub error: Option<String>,
+}
+
+impl TagEditor {
+    /// The value that will be saved.
+    pub fn current(&self, key: &Pick) -> &str {
+        match key {
+            Pick::Field(i) => &self.values[*i],
+            Pick::User(k) => self.user.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map_or("", |(_, v)| v),
+        }
+    }
+
+    pub fn agrees(&self, side: &tags::Side, key: &Pick) -> bool {
+        match key {
+            Pick::Field(i) => side.agrees(*i, self.current(key)),
+            Pick::User(k) => ["", self.current(key)].contains(&side.user_value(k)),
+        }
+    }
+
+    /// Everything at least one tag has a value for.
+    pub fn compared(&self) -> Vec<Pick> {
+        let mut list: Vec<Pick> = (0..fields::count()).filter(|&i| self.sides.iter().any(|s| !s.values[i].is_empty())).map(Pick::Field).collect();
+        let mut names: Vec<&String> = Vec::new();
+        for (k, _) in self.sides.iter().flat_map(|s| &s.user) {
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(k)) {
+                names.push(k);
+            }
+        }
+        list.extend(names.into_iter().cloned().map(Pick::User));
+        list
+    }
+
+    pub fn differs(&self, key: &Pick) -> bool {
+        self.sides.iter().any(|s| !self.agrees(s, key))
+    }
+
+    /// Takes the value of one tag for all of them.
+    pub fn pick(&mut self, side: usize, key: Pick) {
+        // A shortened copy of the current value does not replace it.
+        if !self.agrees(&self.sides[side], &key) {
+            match &key {
+                Pick::Field(i) => {
+                    self.values[*i] = self.sides[side].values[*i].clone();
+                    if fields::FIELDS[*i].code == "IP" {
+                        self.people = tags::text_to_people(&self.values[*i]);
+                    }
+                }
+                Pick::User(k) => {
+                    let v = self.sides[side].user_value(k).to_string();
+                    match self.user.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(k)) {
+                        Some(u) => u.1 = v,
+                        None => self.user.push((k.clone(), v)),
+                    }
+                }
+            }
+        }
+        if !self.picked.contains(&key) {
+            self.picked.push(key);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1203,12 +1286,16 @@ impl App {
         self.finish_edit();
         let Some(r) = self.rows.get(row) else { return };
         let pics = r.pics.as_ref().map_or_else(|| tags::read_pictures(&r.data.path), |c| c.pictures(&r.data.path));
-        let (pics, error) = match pics {
+        let (pics, mut error) = match pics {
             Ok(p) => (p, None),
             Err(e) => (Vec::new(), Some(e)),
         };
+        let sides = tags::sides(&r.data.path).unwrap_or_else(|e| {
+            error = Some(e);
+            Vec::new()
+        });
         let people = fields::by_code("IP").map(|i| tags::text_to_people(&r.values[i])).unwrap_or_default();
-        self.editor = Some(TagEditor { row, tab, values: r.values.clone(), user: r.user.clone(), pics, pics_changed: false, people, error });
+        self.editor = Some(TagEditor { row, tab, values: r.values.clone(), user: r.user.clone(), pics, pics_changed: false, people, sides, picked: r.picked.clone(), only_different: false, error });
         self.cursor.0 = row;
         self.selected = BTreeSet::from([row]);
         self.scroll_to = Some(row);
@@ -1226,11 +1313,12 @@ impl App {
         }
         let Some(r) = self.rows.get_mut(e.row) else { return };
         let user: Vec<_> = e.user.iter().filter(|(k, v)| !k.trim().is_empty() && !v.is_empty()).cloned().collect();
-        if r.values != e.values || r.user != user || e.pics_changed {
+        if r.values != e.values || r.user != user || r.picked != e.picked || e.pics_changed {
             r.result = None;
         }
         r.values = e.values.clone();
         r.user = user;
+        r.picked = e.picked.clone();
         if e.pics_changed {
             r.pics = Some(PicChange::Replace(e.pics.clone()));
         }
@@ -2411,6 +2499,47 @@ mod tests {
     }
 
     #[test]
+    fn the_chosen_value_reaches_every_tag() {
+        let (dir, _) = crate::tags::tests::samples("picked");
+        let (ctx, mut a) = app_in(&dir);
+        let p = dir.join("a.mp3");
+        let row = |a: &App| a.rows.iter().position(|r| r.data.path == p).unwrap();
+        // Two tags that say different things.
+        let ws = WriteSettings::default();
+        let set = |v: &str| Changes { fields: vec![(fields::ARTIST, v.into()), (fields::TITLE, v.into())], ..Default::default() };
+        tags::write(&p, &set("Alt"), &ws).unwrap();
+        tags::sync_id3(&p, Sync::NewToOld, false, true, &ws).unwrap();
+        let old = std::fs::read(&p).unwrap();
+        tags::sync_id3(&p, Sync::OldToNew, false, true, &ws).unwrap();
+        tags::write(&p, &set("Neu"), &ws).unwrap();
+        let mut both = std::fs::read(&p).unwrap();
+        both.extend(&old[old.len() - 128..]);
+        std::fs::write(&p, both).unwrap();
+        a.scan(&ctx);
+        wait(&mut a);
+
+        // The old tag is right about the artist, the new one about the title.
+        let i = row(&a);
+        a.open_editor(i, 6);
+        let e = a.editor.as_mut().unwrap();
+        assert_eq!(e.sides.len(), 2);
+        assert_eq!(e.compared().into_iter().filter(|k| e.differs(k)).count(), 2);
+        e.pick(1, Pick::Field(fields::ARTIST));
+        e.pick(0, Pick::Field(fields::TITLE));
+        a.keep_editor();
+        a.editor = None;
+        assert_eq!(a.unsaved(), 1);
+        assert_eq!(a.preview_lines(What::Both).len(), 2);
+        a.update(&ctx, What::Both);
+        wait(&mut a);
+        assert_eq!(a.unsaved(), 0);
+        for s in tags::sides(&p).unwrap() {
+            assert_eq!([&s.values[fields::ARTIST], &s.values[fields::TITLE]], ["Alt", "Neu"], "{}", s.name);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn every_area_can_be_drawn() {
         use eframe::App as _;
         let (dir, _) = crate::tags::tests::samples("drawn");
@@ -2437,7 +2566,7 @@ mod tests {
             draw(&mut a);
         }
         a.rows[0].values[fields::TITLE] = "neu".into();
-        for tab in 0..6 {
+        for tab in 0..7 {
             a.open_editor(0, tab);
             draw(&mut a);
             assert!(a.editor.is_some());

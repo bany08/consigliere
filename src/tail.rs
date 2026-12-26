@@ -177,6 +177,11 @@ impl Id3v1 {
         }
     }
 
+    /// How the tag looks once it is stored, with shortened texts.
+    pub fn stored(&self) -> Self {
+        Self::parse(&self.to_bytes())
+    }
+
     fn to_bytes(&self) -> Vec<u8> {
         let mut out = b"TAG".to_vec();
         for (s, n) in [(&self.title, 30), (&self.artist, 30), (&self.album, 30), (&self.year, 4), (&self.comment, 28)] {

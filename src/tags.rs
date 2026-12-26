@@ -584,6 +584,65 @@ fn ape_pictures(items: &[ApeItem]) -> Vec<Pic> {
 
 // ---------------------------------------------------------------- reading
 
+/// The content of one of several tags in the same file.
+pub struct Side {
+    pub name: String,
+    pub values: Vec<String>,
+    pub user: Vec<(String, String)>,
+    is_id3v1: bool,
+}
+
+impl Side {
+    /// Whether this tag says the same, as far as it has room for it. An empty place is no contradiction.
+    pub fn agrees(&self, field: usize, value: &str) -> bool {
+        let own = &self.values[field];
+        if own.is_empty() || own == value {
+            return true;
+        }
+        if self.is_id3v1 {
+            let mut t = Id3v1::default();
+            set_id3v1(&mut t, field, value);
+            return from_id3v1(&t.stored()).values[field] == *own;
+        }
+        // One tag may know the day, the other only the year.
+        let year = |v: &str| v.len() == 4 && id3v2::year_of(v) == Some(v);
+        matches!(field, fields::YEAR | fields::ORIGINAL_YEAR) && (year(own) || year(value)) && id3v2::year_of(own) == id3v2::year_of(value)
+    }
+
+    pub fn user_value(&self, key: &str) -> &str {
+        self.user.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map_or("", |(_, v)| v)
+    }
+}
+
+/// All tags of a file, the one that counts first. Empty for formats with only one kind of tag.
+pub fn sides(path: &Path) -> Result<Vec<Side>> {
+    let kind = Kind::of(path).ok_or_else(unknown_type)?;
+    if !matches!(kind.family(), Family::Id3 | Family::Ape) {
+        return Ok(Vec::new());
+    }
+    let mut file = File::open(path).map_err(say)?;
+    let v2 = id3v2::read(&mut file).map_err(say)?;
+    let tail = tail::read(&mut file).map_err(say)?;
+    let side = |name: String, g: Gathered, is_id3v1| Side { name, values: g.values, user: g.user, is_id3v1 };
+    let mut list = Vec::new();
+    if let Some(t) = &v2 {
+        list.push(side(format!("ID3v2.{}", t.major), from_id3v2(t), false));
+    }
+    if let Some(t) = &tail.ape {
+        let at = if kind.family() == Family::Ape { 0 } else { list.len() };
+        list.insert(at, side("APEv2".into(), from_ape(t), false));
+    }
+    if let Some(t) = &tail.id3v1 {
+        list.push(side("ID3v1".into(), from_id3v1(t), true));
+    }
+    if let Some(text) = tail.lyrics3_text() {
+        let mut g = Gathered::new();
+        g.values[fields::LYRICS] = text;
+        list.push(side("Lyrics3".into(), g, false));
+    }
+    Ok(list)
+}
+
 pub fn read(path: &Path) -> Result<FileData> {
     let kind = Kind::of(path).ok_or_else(unknown_type)?;
     let mut file = File::open(path).map_err(say)?;
@@ -1452,6 +1511,31 @@ pub mod tests {
         assert_eq!(v2.user("TXXX"), [("REPLAYGAIN_TRACK_GAIN".to_string(), "-7.10 dB".to_string()), ("MP3GAIN_MINMAX".to_string(), "089,196".to_string())]);
         assert_eq!(v2.pictures().iter().map(|p| p.kind).collect::<Vec<_>>(), [4, 3]);
         assert_eq!(crate::audio::checksum(&p).unwrap(), sum);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tags_are_compared_as_far_as_they_reach() {
+        let (dir, _) = samples("sides");
+        let p = dir.join("a.mp3");
+        let long = "Ein ziemlich langer Titel mit mehr als dreißig Zeichen";
+        let mut front = id3v2::Tag::new(3);
+        front.set_text("TIT2", long);
+        front.set_text("TPE1", "Richtig");
+        front.set_date("1987-05-31");
+        let mut old = Id3v1 { artist: "Falsch".into(), year: "1987".into(), genre: 255, ..Default::default() };
+        set_id3v1(&mut old, fields::TITLE, long);
+        let mut tail = Tail { id3v1: Some(old), ..Default::default() };
+        tail.set_ape("Year", "1988");
+        tail.set_ape("Album", "Nur hier");
+        dress(&p, &front, tail);
+        let list = sides(&p).unwrap();
+        assert_eq!(list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["ID3v2.3", "APEv2", "ID3v1"]);
+        let now = read(&p).unwrap().values;
+        let differ: Vec<(usize, &str)> =
+            (0..fields::count()).flat_map(|f| list.iter().filter(|s| !s.agrees(f, &now[f])).map(|s| (f, s.name.as_str())).collect::<Vec<_>>()).collect();
+        assert_eq!(differ, [(fields::ARTIST, "ID3v1"), (fields::YEAR, "APEv2")]);
+        assert!(sides(&dir.join("a.flac")).unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

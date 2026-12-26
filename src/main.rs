@@ -86,6 +86,7 @@ impl Shot {
             "online" => a.right = RightTab::Online,
             "editor" => a.open_editor(0, 0),
             "pictures" => a.open_editor(0, 4),
+            "compare" => a.open_editor(0, 6),
             "options" => a.dialog = Some(Dialog::Options(0)),
             "tags" => a.dialog = Some(Dialog::Options(3)),
             "columns" => a.dialog = Some(Dialog::Columns),

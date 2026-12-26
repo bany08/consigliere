@@ -4,7 +4,7 @@ use eframe::egui::{self, RichText, Ui};
 
 use super::colors;
 use super::right::{choose_picture, clipboard_picture, picture_type};
-use crate::app::{App, TagEditor};
+use crate::app::{App, Pick, TagEditor};
 use crate::fields::{self, FIELDS};
 use crate::i18n::tr;
 use crate::tags::Pic;
@@ -102,6 +102,10 @@ impl App {
                         tr("Liedtext", "Lyrics").to_string(),
                         format!("{} ({})", tr("Bilder", "Pictures"), e.pics.len()),
                         tr("Beteiligte & Adressen", "People & URLs").to_string(),
+                        match e.compared().iter().filter(|k| e.differs(k)).count() {
+                            0 => tr("Vergleich", "Compare").to_string(),
+                            n => format!("⚠ {} ({n})", tr("Vergleich", "Compare")),
+                        },
                     ];
                     for (i, t) in tabs.into_iter().enumerate() {
                         ui.selectable_value(&mut e.tab, i, t);
@@ -167,12 +171,91 @@ impl App {
                 ui.add_sized(ui.available_size(), egui::TextEdit::multiline(&mut e.values[fields::LYRICS]));
             }
             4 => self.editor_pictures(ui, e),
+            6 => self.editor_compare(ui, e),
             _ => {
                 ui.label(tr("Beteiligte", "Involved people"));
                 pairs(ui, "people", &mut e.people, tr("Aufgabe", "Role"), tr("Name", "Name"));
                 ui.separator();
                 lines(ui, &mut e.values, (0..fields::count()).filter(|i| fields::is_people_or_url(*i) && FIELDS[*i].code != "IP"), &[]);
             }
+        }
+    }
+
+    /// All tags of the file side by side. A click takes a value for all of them.
+    fn editor_compare(&mut self, ui: &mut Ui, e: &mut TagEditor) {
+        use egui_extras::{Column as Width, TableBuilder};
+        let text = match e.sides.len() {
+            0 => tr("Diese Datei enthält höchstens eine Art von Tags. Es gibt nichts zu vergleichen.", "This file has at most one kind of tag. There is nothing to compare."),
+            1 => tr("Diese Datei enthält nur einen Tag. Es gibt nichts zu vergleichen.", "This file has only one tag. There is nothing to compare."),
+            _ => tr(
+                "Rot weicht vom geltenden Wert ab. Ein Klick übernimmt einen Wert für alle Tags; „Merken“ und „Aktualisieren“ speichern ihn.",
+                "Red differs from the value that counts. A click takes a value for all tags; \"Save\" here and then \"Update\" write it.",
+            ),
+        };
+        ui.add(egui::Label::new(text).wrap());
+        if e.sides.is_empty() {
+            return;
+        }
+        if e.sides.len() > 1 {
+            ui.checkbox(&mut e.only_different, tr("Nur Unterschiede zeigen", "Show only differences"));
+        }
+        let mut keys = e.compared();
+        if e.only_different {
+            keys.retain(|k| e.differs(k) || e.picked.contains(k));
+        }
+        let mut chosen = None;
+        let w = ui.available_width() - 110.0;
+        TableBuilder::new(ui)
+            .striped(true)
+            .vscroll(false)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Width::initial(102.0).clip(true).resizable(true))
+            .columns(Width::initial(w / (e.sides.len() + 1) as f32 - 9.0).clip(true).resizable(true), e.sides.len() + 1)
+            .header(20.0, |mut h| {
+                for t in [tr("Feld", "Field"), tr("Gilt", "Counts")].into_iter().chain(e.sides.iter().map(|s| s.name.as_str())) {
+                    h.col(|ui| {
+                        ui.strong(t);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(22.0, keys.len(), |mut row| {
+                    let key = &keys[row.index()];
+                    let name = match key {
+                        Pick::Field(i) => FIELDS[*i].name(),
+                        Pick::User(k) => k,
+                    };
+                    let line = |v: &str| v.replace(['\r', '\n'], " ");
+                    for t in [RichText::new(name), RichText::new(line(e.current(key))).strong()] {
+                        row.col(|ui| {
+                            ui.add(egui::Label::new(t).truncate());
+                        });
+                    }
+                    for (n, s) in e.sides.iter().enumerate() {
+                        let v = match key {
+                            Pick::Field(i) => &s.values[*i],
+                            Pick::User(k) => s.user_value(k),
+                        };
+                        row.col(|ui| {
+                            if v.is_empty() {
+                                ui.weak("–");
+                                return;
+                            }
+                            let good = e.agrees(s, key);
+                            let t = if good { RichText::new(line(v)) } else { RichText::new(line(v)).color(colors::bad()) };
+                            let r = ui.add(egui::Button::selectable(good && e.picked.contains(key), t).truncate());
+                            if r.on_hover_text(v).clicked() {
+                                chosen = Some((n, key.clone()));
+                            }
+                        });
+                    }
+                });
+            });
+        if e.sides.len() > 1 && keys.is_empty() {
+            ui.label(RichText::new(tr("Alle Tags stimmen überein.", "All tags agree.")).color(colors::good()));
+        }
+        if let Some((n, key)) = chosen {
+            e.pick(n, key);
         }
     }
 
