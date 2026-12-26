@@ -1,10 +1,12 @@
 # Builds the downloads for Linux, Windows and macOS when a tag such as v0.1.0 is pushed.
+# Can also be started by hand under "Actions"; choose the tag there, not a branch.
 # The release stays a draft until all four are there.
 name: Downloads
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
