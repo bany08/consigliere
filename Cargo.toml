@@ -1,0 +1,32 @@
+[package]
+name = "consigliere"
+version = "0.1.0"
+edition = "2021"
+description = "Verwaltung von Musikdateien: Metadaten, Umbenennen, Ordnen, Duplikate, Bibliothek"
+
+[dependencies]
+eframe = "0.38"
+egui_extras = "0.38"
+lofty = "0.26"
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+ureq = { version = "3", features = ["json"] }
+arboard = "3"
+trash = "5"
+open = "5"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "7"
+md-5 = "0.11"
+walkdir = "3"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+strip = true
+
+# Only for the option that starts without taking the focus.
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30", default-features = false }

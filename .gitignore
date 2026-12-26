@@ -1,0 +1,6 @@
+target/
+shots/
+.claude/
+# Working notes
+MECHANICS.md
+mechanics.json

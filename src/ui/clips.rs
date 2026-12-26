@@ -1,0 +1,299 @@
+//! Page for excerpts: choose songs, find the right place, check the details, export.
+
+use std::path::PathBuf;
+
+use eframe::egui::{self, Color32, RichText, Sense, Ui};
+use egui_extras::{Column as Width, TableBuilder};
+
+use super::colors;
+use super::grid::{check_mark, fill, header};
+use super::{caption, open_external, pick_folder};
+use crate::app::App;
+use crate::i18n::tr;
+use crate::{clip, convert, fields, text};
+
+/// Entry for seconds, shown as minutes and seconds. Both "75" and "1:15" can be typed.
+fn time(ui: &mut Ui, seconds: &mut u32, max: u32) -> bool {
+    ui.add(
+        egui::DragValue::new(seconds)
+            .range(0..=max)
+            .speed(0.5)
+            .custom_formatter(|n, _| format!("{}:{:02}", n as u32 / 60, n as u32 % 60))
+            .custom_parser(|s| match s.split_once(':') {
+                Some((m, s)) => Some(m.trim().parse::<f64>().ok()? * 60.0 + s.trim().parse::<f64>().ok()?),
+                None => s.trim().parse().ok(),
+            }),
+    )
+    .changed()
+}
+
+/// Text box that fills its cell.
+fn input(ui: &mut Ui, value: &mut String, missing: bool, changed: bool) -> bool {
+    let color = if changed { colors::changed() } else { colors::text() };
+    let hint = if missing { tr("fehlt", "missing") } else { "" };
+    let edit = egui::TextEdit::singleline(value)
+        .margin(egui::Margin::symmetric(4, 1))
+        .align(egui::Align2::LEFT_CENTER)
+        .text_color(color)
+        .hint_text(hint)
+        .background_color(Color32::TRANSPARENT);
+    ui.add_sized(ui.available_size(), edit).changed()
+}
+
+impl App {
+    pub(super) fn clips_page(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("clip tools").show(ui, |ui| {
+            ui.add_enabled_ui(!self.busy(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let chosen: Vec<usize> = (0..self.rows.len()).filter(|&i| self.clip_on(&self.rows[i])).collect();
+                    let there = self.s.clips.folder.is_dir();
+                    let ready = !chosen.is_empty() && there && self.clip_missing().is_empty();
+                    let hint = if chosen.is_empty() {
+                        tr("Erst Lieder ankreuzen", "First check some songs")
+                    } else if !there {
+                        tr("Rechts fehlt noch der Zielordner", "Choose a target folder on the right")
+                    } else {
+                        tr("Ein Hilfsprogramm fehlt, siehe rechts", "A helper program is missing, see the right side")
+                    };
+                    let button = egui::Button::new(format!("✂ {} ({})", tr("Ausschnitte erstellen", "Make excerpts"), chosen.len()));
+                    if ui.add_enabled(ready, button).on_disabled_hover_text(hint).clicked() {
+                        self.make_clips(&ctx);
+                    }
+                    ui.separator();
+                    if ui.button(tr("Alle ankreuzen", "Check all")).clicked() {
+                        self.mark_clips(true);
+                    }
+                    if ui.button(tr("Keine", "None")).clicked() {
+                        self.mark_clips(false);
+                    }
+                    ui.separator();
+                    let hint = tr(
+                        "Fragt MusicBrainz, wann die angekreuzten Lieder zuerst erschienen sind. Gesendet werden Künstler und Titel; je Lied dauert es ein bis drei Sekunden.\nFrühere Jahre werden übernommen und blau gezeigt, die Dateien bleiben vorerst unverändert.",
+                        "Asks MusicBrainz when the checked songs were first released. Artist and title are sent; each song takes one to three seconds.\nEarlier years are taken over and shown in blue, the files stay unchanged for now.",
+                    );
+                    let button = egui::Button::new(tr("🌐 Jahre suchen", "🌐 Find years"));
+                    if ui.add_enabled(!chosen.is_empty(), button).on_hover_text(hint).on_disabled_hover_text(tr("Erst Lieder ankreuzen", "First check some songs")).clicked() {
+                        self.find_first_years(&ctx);
+                    }
+                    let hint = tr("Füllt leere Film-Felder aus Alben wie „Name (Original Soundtrack)“", "Fills empty film fields from albums such as \"Name (Original Soundtrack)\"");
+                    if ui.button(tr("Filme am Album erkennen", "Recognise films by album")).on_hover_text(hint).clicked() {
+                        self.films_from_albums();
+                    }
+                    let gaps = |f: &dyn Fn(&crate::app::Row) -> bool| chosen.iter().filter(|&&i| f(&self.rows[i])).count();
+                    for (n, name) in [
+                        (gaps(&|r| r.values[fields::TITLE].trim().is_empty()), tr("ohne Titel", "without title")),
+                        (gaps(&|r| r.values[fields::ARTIST].trim().is_empty()), tr("ohne Künstler", "without artist")),
+                        (gaps(&|r| r.year().is_empty()), tr("ohne Jahr", "without year")),
+                    ] {
+                        if n > 0 {
+                            ui.label(RichText::new(format!("{n} {name}")).color(colors::bad()));
+                        }
+                    }
+                });
+            });
+        });
+        egui::Panel::right("clip options").resizable(true).default_size(270.0).size_range(230.0..=460.0).show(ui, |ui| {
+            ui.add_enabled_ui(!self.busy(), |ui| self.clip_options(ui));
+        });
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(colors::list())).show(ui, |ui| self.clip_list(ui));
+        if self.player.is_some() {
+            // Notices the end of the sound.
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
+    }
+
+    /// Programs that are needed for the chosen format but not installed.
+    fn clip_missing(&self) -> Vec<&'static str> {
+        clip::chosen(&self.s.presets, &self.s.clips.preset).map_or(vec![tr("ein Format", "a format")], |p| convert::missing(p.tool))
+    }
+
+    fn clip_options(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        let missing = self.clip_missing();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let o = &mut self.s.clips;
+            egui::Grid::new("clip times").num_columns(2).show(ui, |ui| {
+                ui.label(tr("Länge", "Length"));
+                ui.add(egui::DragValue::new(&mut o.seconds).range(5..=600).suffix(" s"));
+                ui.end_row();
+                ui.label(tr("Beginnt sonst bei", "Starts at, if not set"));
+                time(ui, &mut o.start, 3600);
+                ui.end_row();
+            });
+            let hint = tr(
+                "Für jedes Lied lässt sich links ein eigener Beginn einstellen: Zahl ziehen oder anklicken und eintippen.",
+                "Every song can have its own start in the list: drag the number, or click and type.",
+            );
+            ui.add(egui::Label::new(RichText::new(hint).weak()).wrap());
+            ui.checkbox(&mut o.fade, tr("Sanft ein- und ausblenden", "Fade in and out"));
+            ui.add_space(6.0);
+
+            caption(ui, tr("Zielordner", "Target folder"));
+            ui.horizontal(|ui| {
+                let mut path = o.folder.to_string_lossy().into_owned();
+                if ui.add(egui::TextEdit::singleline(&mut path).desired_width(ui.available_width() - 34.0)).changed() {
+                    o.folder = PathBuf::from(path);
+                }
+                if ui.button("🗁").on_hover_text(tr("Ordner auswählen", "Choose folder")).clicked() {
+                    if let Some(p) = pick_folder(if o.folder.is_dir() { &o.folder } else { &self.s.folder }) {
+                        o.folder = p;
+                    }
+                }
+            });
+            if !o.folder.is_dir() {
+                ui.label(RichText::new(tr("Bitte einen Ordner wählen.", "Please choose a folder.")).color(colors::bad()));
+            }
+            ui.add_space(6.0);
+
+            caption(ui, "Format");
+            let current = clip::chosen(&self.s.presets, &o.preset).map_or("", |p| p.name.as_str());
+            let mut chosen = None;
+            egui::ComboBox::from_id_salt("clip preset").width(ui.available_width()).selected_text(current).show_ui(ui, |ui| {
+                for p in clip::usable(&self.s.presets) {
+                    if ui.selectable_label(p.name == current, &p.name).clicked() {
+                        chosen = Some(p.name.clone());
+                    }
+                }
+            });
+            if let Some(p) = chosen {
+                o.preset = p;
+            }
+            if !missing.is_empty() {
+                let t = tr("Dafür fehlt auf diesem Rechner:", "Missing on this computer:");
+                ui.label(RichText::new(format!("{t} {}", missing.join(", "))).color(colors::bad()));
+            }
+            ui.add_space(6.0);
+
+            caption(ui, tr("Dateinamen", "Filenames"));
+            ui.radio_value(&mut o.hidden_names, false, tr("001 - Künstler - Titel", "001 - Artist - Title"));
+            ui.radio_value(&mut o.hidden_names, true, tr("001 (verrät nichts)", "001 (gives nothing away)"));
+            ui.add_space(6.0);
+
+            caption(ui, tr("Angaben zum Lied", "Details of the song"));
+            ui.checkbox(&mut o.tags, tr("in die Ausschnitte schreiben", "write into the excerpts"))
+                .on_hover_text(tr("Titel, Künstler, Jahr, Film und Bild. Ein Abspielgerät kann sie anzeigen.", "Title, artist, year, film and picture. A player may show them."));
+            ui.checkbox(&mut o.list, tr("Kartenliste dazulegen", "Add a card list")).on_hover_text(tr(
+                "Tabelle „Kartenliste.csv“ mit Nummer, Datei, Titel, Künstler, Jahr und Film. Weitere Ausschnitte werden angehängt.",
+                "Table \"Kartenliste.csv\" with number, file, title, artist, year and film. Further excerpts are added to it.",
+            ));
+            ui.add_space(8.0);
+            if ui.add_enabled(o.folder.is_dir(), egui::Button::new(tr("Zielordner öffnen", "Open target folder"))).clicked() {
+                let p = o.folder.clone();
+                open_external(self, &p);
+            }
+        });
+    }
+
+    fn clip_list(&mut self, ui: &mut Ui) {
+        if self.rows.is_empty() {
+            ui.centered_and_justified(|ui| {
+                let t = if self.busy() {
+                    tr("Dateien werden gelesen …", "Reading files …")
+                } else {
+                    tr(
+                        "Links einen Ordner mit Musik anklicken.\nLinks unten schließt „Unterordner“ auch die Ordner darunter ein.",
+                        "Click a folder with music on the left.\n\"Sub folders\" at the lower left includes the folders below.",
+                    )
+                };
+                ui.label(RichText::new(t).color(colors::faint()));
+            });
+            return;
+        }
+        let can_play = convert::installed("ffplay");
+        let mut play = None;
+        let busy = self.busy();
+        let (default, seconds) = (self.s.clips.start, self.s.clips.seconds);
+        let playing = self.player.as_ref().map(|p| p.path.clone());
+        let (rows, clips) = (&mut self.rows, &mut self.clips);
+        egui::ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(1.0, 1.0);
+            if busy {
+                ui.disable();
+            }
+            let mut t = TableBuilder::new(ui)
+                .id_salt("clips")
+                .cell_margin(egui::Margin::ZERO)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .auto_shrink(false)
+                .column(Width::exact(28.0))
+                .column(Width::exact(30.0));
+            for w in [50.0, 48.0, 160.0, 130.0, 56.0, 130.0, 170.0] {
+                t = t.column(Width::initial(w).at_least(34.0).resizable(true).clip(true));
+            }
+            t.header(21.0, |mut h| {
+                for name in ["", "", tr("Beginn", "Start"), tr("Dauer", "Duration"), tr("Titel", "Title"), tr("Künstler", "Artist"), tr("Jahr", "Year"), tr("Film/Serie", "Film/series"), tr("Datei / Ergebnis", "File / result")] {
+                    h.col(|ui| header(ui, name));
+                }
+            })
+            .body(|body| {
+                body.rows(23.0, rows.len(), |mut line| {
+                    let i = line.index();
+                    let row = &mut rows[i];
+                    let mark = clips.get(&row.data.path).cloned().unwrap_or_default();
+                    let mut new = mark.clone();
+                    let back = if mark.on { colors::tint(0x93b9ce) } else { colors::list() };
+                    line.col(|ui| {
+                        fill(ui, colors::margin());
+                        if check_mark(ui, mark.on) {
+                            new.on = !mark.on;
+                        }
+                    });
+                    line.col(|ui| {
+                        fill(ui, back);
+                        let here = playing.as_ref() == Some(&row.data.path);
+                        let button = egui::Button::new(if here { "⏹" } else { "▶" }).small();
+                        let hint = if can_play { tr("Ausschnitt anhören", "Listen to the excerpt") } else { tr("Zum Anhören fehlt auf diesem Rechner: ffplay", "Missing on this computer for listening: ffplay") };
+                        ui.add_space(3.0);
+                        if ui.add_enabled(can_play, button).on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
+                            play = Some(i);
+                        }
+                    });
+                    line.col(|ui| {
+                        fill(ui, back);
+                        // The latest start that still leaves room for the whole length.
+                        let last = clip::window(row.data.audio.ms, u32::MAX, seconds).0 as u32;
+                        let mut start = mark.start.unwrap_or(default).min(last);
+                        if time(ui, &mut start, last) {
+                            new.start = Some(start);
+                        }
+                    });
+                    line.col(|ui| {
+                        fill(ui, back);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(text::duration(row.data.audio.ms)).size(12.5).color(colors::text()));
+                    });
+                    let year = row.year_field();
+                    let no_year = row.year().is_empty();
+                    for f in [fields::TITLE, fields::ARTIST, year, fields::FILM] {
+                        line.col(|ui| {
+                            let changed = row.values[f] != row.data.values[f];
+                            let missing = mark.on && f != fields::FILM && (row.values[f].trim().is_empty() || f == year && no_year);
+                            fill(ui, if missing { colors::tint(0xe0453a) } else { back });
+                            if input(ui, &mut row.values[f], missing, changed) {
+                                row.result = None;
+                            }
+                        });
+                    }
+                    line.col(|ui| {
+                        fill(ui, back);
+                        ui.add_space(4.0);
+                        let file = |p: &std::path::Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        let (t, color) = match &mark.result {
+                            Some(Ok(p)) => (format!("✔ {}", file(p)), colors::good()),
+                            Some(Err(e)) => (format!("✖ {e}"), colors::bad()),
+                            None => (file(&row.data.path), colors::text()),
+                        };
+                        ui.add(egui::Label::new(RichText::new(t).size(12.5).color(color)).truncate().sense(Sense::hover()));
+                    });
+                    if new.on != mark.on || new.start != mark.start {
+                        clips.insert(row.data.path.clone(), new);
+                    }
+                });
+            });
+        });
+        if let Some(i) = play {
+            self.play_clip(i);
+        }
+    }
+}
