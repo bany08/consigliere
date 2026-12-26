@@ -107,6 +107,19 @@ impl Drop for Temp {
     }
 }
 
+/// A helper program. Windows would otherwise open a black text window for each of them.
+#[allow(unused_mut)]
+pub fn command(program: &str) -> Command {
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
 pub fn run(c: &mut Command) -> Result<()> {
     let out = c.stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if out.status.success() {
@@ -120,9 +133,9 @@ pub fn run(c: &mut Command) -> Result<()> {
 pub fn encode(preset: &Preset, wav: &Path, to: &Path) -> Result<()> {
     let options = preset.options.split_whitespace();
     match preset.tool {
-        Tool::Lame => run(Command::new("lame").arg("--quiet").args(options).arg(wav).arg(to)),
-        Tool::Oggenc => run(Command::new("oggenc").arg("-Q").args(options).arg("-o").arg(to).arg(wav)),
-        Tool::Mpcenc => run(Command::new("mpcenc").args(["--silent", "--overwrite"]).args(options).arg(wav).arg(to)),
+        Tool::Lame => run(command("lame").arg("--quiet").args(options).arg(wav).arg(to)),
+        Tool::Oggenc => run(command("oggenc").arg("-Q").args(options).arg("-o").arg(to).arg(wav)),
+        Tool::Mpcenc => run(command("mpcenc").args(["--silent", "--overwrite"]).args(options).arg(wav).arg(to)),
         Tool::Wav => std::fs::rename(wav, to).map_err(|e| e.to_string()),
     }
 }
@@ -147,7 +160,7 @@ pub fn convert(source: &Path, preset: &Preset, folder: Option<&Path>, after: Sou
     let wav = Temp(folder.join(format!("{id}.wav")));
     let half = Temp(folder.join(format!("{id}.{}.part", preset.tool.extension())));
 
-    run(Command::new("ffmpeg").args(["-v", "error", "-y", "-i"]).arg(source).args(["-map", "0:a:0", "-map_metadata", "-1", "-f", "wav"]).arg(&wav.0))?;
+    run(command("ffmpeg").args(["-v", "error", "-y", "-i"]).arg(source).args(["-map", "0:a:0", "-map_metadata", "-1", "-f", "wav"]).arg(&wav.0))?;
     encode(preset, &wav.0, &half.0)?;
 
     // The source is moved out of the way first, so an MP3 can be made from an MP3.

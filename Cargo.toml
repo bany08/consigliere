@@ -3,6 +3,9 @@ name = "consigliere"
 version = "0.1.0"
 edition = "2021"
 description = "Verwaltung von Musikdateien: Metadaten, Umbenennen, Ordnen, Duplikate, Bibliothek"
+license = "MIT"
+repository = "https://github.com/bany08/consigliere"
+publish = false
 
 [dependencies]
 eframe = "0.38"

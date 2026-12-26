@@ -149,7 +149,23 @@ fn icon() -> egui::IconData {
     egui::IconData { rgba, width: SIZE as u32, height: SIZE as u32 }
 }
 
+/// Programs started by a click on macOS do not see the folders where Homebrew puts ffmpeg and lame.
+#[cfg(target_os = "macos")]
+fn find_helpers() {
+    let mut folders: Vec<PathBuf> = std::env::var_os("PATH").iter().flat_map(std::env::split_paths).collect();
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from) {
+        if !folders.contains(&extra) {
+            folders.push(extra);
+        }
+    }
+    if let Ok(path) = std::env::join_paths(folders) {
+        std::env::set_var("PATH", path);
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    find_helpers();
     let mut args = std::env::args_os().skip(1);
     let mut shot = None;
     let mut page = String::new();

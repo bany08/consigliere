@@ -1,0 +1,98 @@
+# Builds the downloads for Linux, Windows and macOS when a tag such as v0.1.0 is pushed.
+# The release stays a draft until all four are there.
+name: Downloads
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Tag and program must have the same version
+        run: grep -qxF "version = \"${TAG#v}\"" Cargo.toml
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Collect the licences of the libraries
+        run: python3 tools/licenses.py Lizenzen-Bibliotheken.txt
+      - name: Start the release as a draft
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --draft --prerelease --title "Consigliere ${TAG#v}" --notes-file .github/release-notes.md
+          gh release upload "$TAG" Lizenzen-Bibliotheken.txt --clobber
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, file: Consigliere-Linux.tar.gz, flags: "" }
+          # Without the flag Windows would need an extra Microsoft package.
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, file: Consigliere-Windows.zip, flags: "-C target-feature=+crt-static" }
+          - { os: macos-latest, target: aarch64-apple-darwin, file: Consigliere-macOS-Apple.zip, flags: "" }
+          - { os: macos-latest, target: x86_64-apple-darwin, file: Consigliere-macOS-Intel.zip, flags: "" }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      FILE: ${{ matrix.file }}
+      RUSTFLAGS: ${{ matrix.flags }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable && rustup target add "$TARGET"
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Pack
+        run: |
+          mkdir -p pack/Consigliere
+          cp LICENSE pack/Consigliere/Lizenz.txt
+          gh release download "$TAG" --pattern Lizenzen-Bibliotheken.txt --dir pack/Consigliere
+          built="target/$TARGET/release"
+          case "$RUNNER_OS" in
+            Linux)
+              cp "$built/consigliere" pack/Consigliere/
+              tar -C pack -czf "$FILE" Consigliere
+              ;;
+            Windows)
+              cp "$built/consigliere.exe" pack/Consigliere/Consigliere.exe
+              (cd pack && 7z a "../$FILE" Consigliere)
+              ;;
+            macOS)
+              app=pack/Consigliere/Consigliere.app
+              mkdir -p "$app/Contents/MacOS"
+              cp "$built/consigliere" "$app/Contents/MacOS/"
+              sed "s/VERSION/${TAG#v}/" tools/Info.plist > "$app/Contents/Info.plist"
+              plutil -lint "$app/Contents/Info.plist"
+              codesign --force --sign - "$app"
+              ditto -c -k --keepParent pack/Consigliere "$FILE"
+              ;;
+          esac
+      - name: Add to the release
+        run: gh release upload "$TAG" "$FILE" --clobber
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Show the release
+        run: gh release edit "$TAG" --draft=false

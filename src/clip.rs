@@ -1,7 +1,7 @@
 //! Short excerpts of songs, for example for a music quiz, with a list of what they are.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -121,7 +121,7 @@ pub fn make(j: &Job, ws: &WriteSettings) -> Result<PathBuf> {
     let id = format!(".consigliere-{}-clip", std::process::id());
     let wav = convert::Temp(j.folder.join(format!("{id}.wav")));
     let half = convert::Temp(j.folder.join(format!("{id}.{}", j.preset.tool.extension())));
-    let mut c = Command::new("ffmpeg");
+    let mut c = convert::command("ffmpeg");
     c.args(["-v", "error", "-y", "-ss", &format!("{:.3}", j.start), "-t", &format!("{:.3}", j.len), "-i"]).arg(j.source);
     c.args(["-map", "0:a:0", "-map_metadata", "-1"]);
     if j.fade && j.len > 4.0 {
@@ -203,7 +203,7 @@ pub struct Player {
 
 impl Player {
     pub fn start(path: &Path, start: f64, len: f64) -> Result<Player> {
-        let child = Command::new("ffplay")
+        let child = convert::command("ffplay")
             .args(["-v", "quiet", "-nodisp", "-autoexit", "-vn", "-ss", &format!("{start:.3}"), "-t", &format!("{len:.3}"), "-i"])
             .arg(path)
             .stdin(Stdio::null())

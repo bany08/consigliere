@@ -28,8 +28,26 @@ WavPack und TTA.
 
 ## Installieren
 
-Fertige Pakete gibt es noch nicht, das Programm wird aus dem Quelltext gebaut. Nötig ist
-[Rust](https://rustup.rs) ab Version 1.95.
+Fertige Pakete für Linux, Windows und macOS stehen unter
+[Releases](https://github.com/bany08/consigliere/releases): herunterladen, entpacken, starten. Das Programm ist nicht
+signiert, deshalb warnen Windows und macOS beim ersten Start; was dann zu tun ist, steht beim Download.
+
+### Hilfsprogramme
+
+Einige Funktionen nutzen Hilfsprogramme, die extra installiert werden. Fehlt eines, sagt das Programm Bescheid; alles
+andere geht trotzdem.
+
+| Hilfsprogramm | Wofür |
+|---|---|
+| `ffmpeg` | Ausschnitte erstellen, Umwandeln |
+| `ffplay` (gehört zu FFmpeg) | Ausschnitte anhören |
+| `lame` | MP3 erzeugen |
+| `oggenc` | Ogg Vorbis erzeugen |
+| `mpcenc` | Musepack erzeugen |
+
+### Selbst bauen
+
+Nötig ist [Rust](https://rustup.rs) ab Version 1.95.
 
 ```sh
 git clone https://github.com/bany08/consigliere.git
@@ -39,16 +57,6 @@ cargo build --release
 ```
 
 Ein Ordner lässt sich gleich mitgeben: `./target/release/consigliere ~/Musik`
-
-Einige Funktionen nutzen Hilfsprogramme. Fehlt eines, sagt das Programm Bescheid; alles andere geht trotzdem.
-
-| Hilfsprogramm | Wofür |
-|---|---|
-| `ffmpeg` | Ausschnitte erstellen, Umwandeln |
-| `ffplay` (gehört zu FFmpeg) | Ausschnitte anhören |
-| `lame` | MP3 erzeugen |
-| `oggenc` | Ogg Vorbis erzeugen |
-| `mpcenc` | Musepack erzeugen |
 
 ## Ausschnitte für ein Musik-Ratespiel
 
@@ -91,11 +99,10 @@ Weitere Ausschnitte werden hinten angehängt.
 
 ## Stand
 
-- Entwickelt und erprobt unter Linux. Der Code ist auch für Windows und macOS gedacht, dort aber noch nie
-  gebaut worden.
+- Entwickelt und erprobt unter Linux. Die Fassungen für Windows und macOS werden automatisch gebaut, ausprobiert
+  hat sie noch niemand.
 - Für APE, MPC und OFR fehlt noch die Probe mit echten Dateien, ebenso für das Umwandeln nach Musepack. Hier
   am besten zuerst mit Kopien arbeiten.
-- Eine Lizenz ist noch nicht festgelegt.
 
 Die Prüfungen laufen mit `cargo test`; einige davon brauchen FFmpeg.
 
@@ -103,3 +110,8 @@ Die Prüfungen laufen mit `cargo test`; einige davon brauchen FFmpeg.
 
 Geschrieben in Rust, mit [egui](https://github.com/emilk/egui) für die Oberfläche und
 [lofty](https://github.com/Serial-ATA/lofty-rs) für einen Teil der Musikformate.
+
+## Lizenz
+
+[MIT](LICENSE): Das Programm darf frei genutzt, verändert und weitergegeben werden, solange der Urheberhinweis
+erhalten bleibt. Die verwendeten Bibliotheken haben eigene Lizenzen; ihre Texte liegen den Downloads bei.
