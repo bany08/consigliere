@@ -255,6 +255,134 @@ pub fn checksum(path: &Path) -> Result<String> {
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Start and length of the parts of a file that hold sound.
+pub fn ranges(path: &Path) -> Result<Vec<(u64, u64)>> {
+    let mut f = File::open(path).map_err(say)?;
+    let size = f.metadata().map_err(say)?.len();
+    audio_ranges(&mut f, size).map_err(say)
+}
+
+/// Whether both files hold the same sound and a player finds it in the same way.
+pub fn same_sound(a: &Path, b: &Path) -> Result<bool> {
+    if checksum(a)? != checksum(b)? {
+        return Ok(false);
+    }
+    // In MP4, lists outside the sound say where every piece of it starts.
+    if chunk_places(a).map_err(say)? != chunk_places(b).map_err(say)? {
+        return Ok(false);
+    }
+    if code_books(a).map_err(say)? != code_books(b).map_err(say)? {
+        return Ok(false);
+    }
+    let facts = |p: &Path| Kind::of(p).and_then(|k| inspect(p, k).ok()).map(|a| (a.ms, a.samplerate));
+    Ok(facts(a) == facts(b))
+}
+
+/// The places noted in the lists of an MP4 file, each counted from the start of its sound block.
+/// Empty for all other files.
+fn chunk_places(path: &Path) -> std::io::Result<Vec<(usize, i64)>> {
+    let mut f = File::open(path)?;
+    let size = f.metadata()?.len();
+    let mut mark = [0; 8];
+    if size < 8 || f.read_exact(&mut mark).is_err() || &mark[4..] != b"ftyp" {
+        return Ok(Vec::new());
+    }
+    let sound = audio_ranges(&mut f, size)?;
+    let mut places = Vec::new();
+    // Parts still to look into.
+    let mut open = vec![(0, size)];
+    while let Some((mut pos, end)) = open.pop() {
+        while pos + 8 <= end {
+            let mut h = [0; 16];
+            f.seek(SeekFrom::Start(pos))?;
+            f.read_exact(&mut h[..8])?;
+            let mut len = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
+            let mut head = 8;
+            if len == 1 {
+                f.read_exact(&mut h[8..])?;
+                len = u64::from_be_bytes(h[8..].try_into().unwrap_or_default());
+                head = 16;
+            } else if len == 0 {
+                len = end - pos;
+            }
+            if len < head || len > end - pos {
+                break;
+            }
+            let name = [h[4], h[5], h[6], h[7]];
+            if matches!(&name, b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"moof" | b"traf") {
+                open.push((pos + head, pos + len));
+            } else if matches!(&name, b"stco" | b"co64" | b"tfhd") {
+                let mut b = vec![0; (len - head) as usize];
+                f.read_exact(&mut b)?;
+                let list = b.get(8..).unwrap_or_default();
+                match &name {
+                    b"stco" => places.extend(list.as_chunks().0.iter().map(|c| u32::from_be_bytes(*c) as u64)),
+                    b"co64" => places.extend(list.as_chunks().0.iter().map(|c| u64::from_be_bytes(*c))),
+                    // Only with this switch the fragment notes a place of its own.
+                    _ if b.get(3).is_some_and(|x| x & 1 != 0) => places.extend(list.first_chunk().map(|c| u64::from_be_bytes(*c))),
+                    _ => {}
+                }
+            }
+            pos += len;
+        }
+    }
+    let from_block = |p: u64| {
+        let i = sound.iter().position(|(from, len)| p < from + len).unwrap_or(sound.len());
+        (i, p as i64 - sound.get(i).map_or(0, |s| s.0 as i64))
+    };
+    Ok(places.into_iter().map(from_block).collect())
+}
+
+/// Start and length of a part of a file.
+type Part = (u64, u64);
+
+/// The packets in front of the sound, and where the sound is in an Ogg file. Page numbers and
+/// sums change with the tags, so only the content of the pages counts.
+fn ogg(f: &mut File, mut pos: u64) -> std::io::Result<(Vec<Vec<u8>>, Vec<Part>)> {
+    let (mut packets, mut open, mut sound) = (Vec::new(), Vec::new(), Vec::new());
+    // Facts, tags and, only for Vorbis, code books. Speex tells how many more there are.
+    let mut wanted = 2;
+    let mut h = [0; 27];
+    while f.seek(SeekFrom::Start(pos)).is_ok() && f.read_exact(&mut h).is_ok() && &h[..4] == b"OggS" {
+        let mut segments = vec![0; h[26] as usize];
+        f.read_exact(&mut segments)?;
+        let len: u64 = segments.iter().map(|&s| s as u64).sum();
+        let body = pos + 27 + segments.len() as u64;
+        if packets.len() < wanted {
+            for s in segments {
+                let mut b = vec![0; s as usize];
+                f.read_exact(&mut b)?;
+                open.extend(b);
+                if s < 255 {
+                    if packets.is_empty() {
+                        if open.starts_with(b"\x01vorbis") {
+                            wanted = 3;
+                        } else if let (true, Some(n)) = (open.starts_with(b"Speex   "), open.get(68..72)) {
+                            wanted += n[0] as usize;
+                        }
+                    }
+                    packets.push(std::mem::take(&mut open));
+                }
+            }
+        } else {
+            sound.push((body, len));
+        }
+        pos = body + len;
+    }
+    Ok((packets, sound))
+}
+
+/// What a decoder needs before the sound of an Ogg file, without the tags. Empty for all other files.
+fn code_books(path: &Path) -> std::io::Result<Vec<Vec<u8>>> {
+    let mut f = File::open(path)?;
+    let start = id3v2::size_at_start(&mut f)?;
+    let mut packets = ogg(&mut f, start)?.0;
+    if packets.len() > 1 {
+        packets.remove(1);
+    }
+    Ok(packets)
+}
+
 /// The parts of a file that hold sound.
 fn audio_ranges(f: &mut File, size: u64) -> std::io::Result<Vec<(u64, u64)>> {
     let front = id3v2::size_at_start(f)?;
@@ -274,22 +402,7 @@ fn audio_ranges(f: &mut File, size: u64) -> std::io::Result<Vec<(u64, u64)>> {
         }
     }
     if n >= 4 && &mark[..4] == b"OggS" {
-        // Header pages have position 0; page numbers and sums change with the tags,
-        // so only the packet bytes count.
-        let mut out = Vec::new();
-        let mut pos = front;
-        let mut h = [0; 27];
-        while f.seek(SeekFrom::Start(pos)).is_ok() && f.read_exact(&mut h).is_ok() && &h[..4] == b"OggS" {
-            let mut segments = vec![0; h[26] as usize];
-            f.read_exact(&mut segments)?;
-            let len: u64 = segments.iter().map(|&s| s as u64).sum();
-            let body = pos + 27 + segments.len() as u64;
-            if h[6..14].iter().any(|&b| b != 0) {
-                out.push((body, len));
-            }
-            pos = body + len;
-        }
-        return Ok(out);
+        return Ok(ogg(f, front)?.1);
     }
     if n == 8 && &mark[4..] == b"ftyp" {
         let mut out = Vec::new();

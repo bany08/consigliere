@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use lofty::config::{ParseOptions, WriteOptions};
@@ -24,6 +25,7 @@ use crate::i18n::tr;
 use crate::id3v2;
 pub use crate::id3v2::Pic;
 use crate::tail::{self, ApeItem, Id3v1, Tail};
+use crate::undo::Undo;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -81,7 +83,7 @@ pub fn is_audio(path: &Path) -> bool {
 }
 
 impl Kind {
-    fn of(path: &Path) -> Option<Kind> {
+    pub fn of(path: &Path) -> Option<Kind> {
         Some(match extension(path).as_str() {
             "mp3" => Kind::Mpeg,
             "aac" => Kind::Aac,
@@ -106,6 +108,11 @@ impl Kind {
             }
             _ => return None,
         })
+    }
+
+    /// MP3 and AAC.
+    pub fn is_id3(self) -> bool {
+        self.family() == Family::Id3
     }
 
     fn family(self) -> Family {
@@ -161,23 +168,39 @@ pub struct FileData {
     pub modified: SystemTime,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
-pub enum Id3Mode {
-    Both,
-    OnlyV1,
-    OnlyV2,
+/// Version of the ID3v2 tag in MP3 and AAC files.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub enum Id3Version {
+    /// 2.3 with UTF-16; every player reads it.
+    #[default]
+    V23,
+    /// 2.4 with UTF-8.
+    V24,
+}
+
+impl Id3Version {
+    fn major(self) -> u8 {
+        match self {
+            Id3Version::V23 => 3,
+            Id3Version::V24 => 4,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct WriteSettings {
-    pub id3: Id3Mode,
+    pub version: Id3Version,
+    /// Removes ID3v1 and APEv2 from MP3 and AAC files; otherwise existing ones are kept in step.
+    pub remove_old: bool,
     pub padding: usize,
     pub keep_date: bool,
+    /// Where the old state of changed files is kept.
+    pub undo: Option<Arc<Undo>>,
 }
 
 impl Default for WriteSettings {
     fn default() -> Self {
-        WriteSettings { id3: Id3Mode::Both, padding: 256, keep_date: false }
+        WriteSettings { version: Id3Version::V23, remove_old: false, padding: 256, keep_date: false, undo: None }
     }
 }
 
@@ -545,7 +568,7 @@ fn open_mp4(path: &Path) -> Result<Mp4File> {
 fn ape_pictures(items: &[ApeItem]) -> Vec<Pic> {
     items
         .iter()
-        .filter(|i| i.is_binary() && i.key.to_lowercase().starts_with("cover art"))
+        .filter(|i| is_ape_cover(i))
         .map(|i| {
             let cut = i.value.iter().position(|&b| b == 0).map_or(0, |p| p + 1);
             let data = i.value[cut..].to_vec();
@@ -647,7 +670,14 @@ pub fn read_pictures(path: &Path) -> Result<Vec<Pic>> {
             if v2.is_empty() || (kind.family() == Family::Ape && !ape.is_empty()) { ape } else { v2 }
         }
         Family::Vorbis => Ogg::open(path, kind)?.pictures().into_iter().map(from_picture).collect(),
-        Family::Mp4 => open_mp4(path)?.ilst().and_then(|t| t.pictures().map(|p| p.map(from_picture).collect())).unwrap_or_default(),
+        Family::Mp4 => {
+            let mut list: Vec<Pic> = open_mp4(path)?.ilst().and_then(|t| t.pictures().map(|p| p.map(from_picture).collect())).unwrap_or_default();
+            // The format does not name the kinds; the first picture is the cover.
+            if let Some(p) = list.first_mut() {
+                p.kind = crate::cover::FRONT;
+            }
+            list
+        }
     })
 }
 
@@ -659,17 +689,8 @@ fn language(values: &[String]) -> String {
 
 fn set_id3v2(tag: &mut id3v2::Tag, field: usize, value: &str, lang: &str) {
     match FIELDS[field].id3 {
-        Id3::Text(id @ ("TYER" | "TORY")) => {
-            let new = if id == "TYER" { "TDRC" } else { "TDOR" };
-            tag.remove(new);
-            tag.remove(id);
-            if id == "TYER" {
-                // Day and time of an older date would no longer fit the new year.
-                tag.remove("TDAT");
-                tag.remove("TIME");
-            }
-            tag.set_text(if tag.major == 4 { new } else { id }, value);
-        }
+        Id3::Text("TYER") => tag.set_date(value),
+        Id3::Text("TORY") => tag.set_original_date(value),
         Id3::Text(id) => tag.set_text(id, value),
         Id3::UserText(name) => {
             for also in FIELDS[field].also {
@@ -703,6 +724,18 @@ fn set_id3v2(tag: &mut id3v2::Tag, field: usize, value: &str, lang: &str) {
     }
 }
 
+/// Fields ID3v1 has a place for.
+const BASIC: [usize; 7] = [fields::TITLE, fields::ARTIST, fields::ALBUM, fields::YEAR, fields::COMMENT, fields::TRACK, fields::GENRE];
+
+/// Whether ID3v1 can show this value, apart from its length.
+fn fits_id3v1(field: usize, value: &str) -> bool {
+    if field == fields::GENRE {
+        GENRES.iter().any(|g| g.eq_ignore_ascii_case(value))
+    } else {
+        value.chars().all(|c| (c as u32) < 256)
+    }
+}
+
 fn set_id3v1(t: &mut Id3v1, field: usize, value: &str) {
     match field {
         fields::TITLE => t.title = value.to_string(),
@@ -728,6 +761,25 @@ fn set_ape(tail: &mut Tail, field: usize, value: &str) {
         tail.set_ape(name, "");
     }
     tail.set_ape(FIELDS[field].ape, value);
+}
+
+fn is_ape_cover(i: &ApeItem) -> bool {
+    i.is_binary() && i.key.to_lowercase().starts_with("cover art")
+}
+
+fn set_ape_pictures(items: &mut Vec<ApeItem>, list: &[Pic]) {
+    items.retain(|i| !is_ape_cover(i));
+    for p in list {
+        let key = PictureType::from_u8(p.kind).as_ape_key().unwrap_or("Cover Art (Other)").to_string();
+        // The format allows every key only once.
+        if items.iter().any(|i| i.key.eq_ignore_ascii_case(&key)) {
+            continue;
+        }
+        let mut value = p.description.as_bytes().to_vec();
+        value.push(0);
+        value.extend_from_slice(&p.data);
+        items.push(ApeItem { key, flags: 2, value });
+    }
 }
 
 fn set_vorbis(c: &mut VorbisComments, key: &str, also: &[&str], value: &str) {
@@ -805,15 +857,13 @@ struct Replacement {
 impl Replacement {
     fn new(path: &Path) -> Result<Self> {
         let original = path.canonicalize().map_err(say)?;
-        let name = original.file_name().unwrap_or_default().to_string_lossy();
-        let temp = original.with_file_name(format!(".consigliere-{}-{name}", std::process::id()));
+        let temp = crate::undo::temp_name(&original);
         Ok(Replacement { original, temp })
     }
 
     fn finish(self) -> Result<()> {
         let rights = std::fs::metadata(&self.original).map_err(say)?.permissions();
         std::fs::set_permissions(&self.temp, rights).map_err(say)?;
-        File::open(&self.temp).and_then(|f| f.sync_all()).map_err(say)?;
         std::fs::rename(&self.temp, &self.original).map_err(say)
     }
 }
@@ -825,66 +875,117 @@ impl Drop for Replacement {
     }
 }
 
-/// Changes the file through a copy.
-fn through_copy(path: &Path, change: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+/// What a finished file is compared with: its old state and the changes that were asked for.
+type Expect<'a> = Option<(&'a FileData, &'a Changes)>;
+
+/// Writes a second file, checks it, and only then puts it in the place of the original.
+/// `make` gets the original and the path of the new file.
+fn replace(path: &Path, settings: &WriteSettings, expect: Expect, make: impl FnOnce(&Path, &Path) -> Result<()>) -> Result<()> {
     let r = Replacement::new(path)?;
-    std::fs::copy(&r.original, &r.temp).map_err(say)?;
-    change(&r.temp)?;
-    r.finish()
+    make(&r.original, &r.temp)?;
+    // Windows allows this only for files opened for writing.
+    File::options().write(true).open(&r.temp).and_then(|f| f.sync_all()).map_err(say)?;
+    check(&r, expect).map_err(|e| format!("{}: {e}", tr("Nicht gespeichert, die Datei ist unverändert", "Not saved, the file is unchanged")))?;
+    let Some(undo) = &settings.undo else { return r.finish() };
+    undo.record(&r.original, &r.temp)?;
+    let original = r.original.clone();
+    r.finish().inspect_err(|_| undo.forget(&original))
+}
+
+fn check(r: &Replacement, expect: Expect) -> Result<()> {
+    if !crate::audio::same_sound(&r.original, &r.temp)? {
+        return Err(tr("der Ton wäre verändert worden", "the sound would have been changed").into());
+    }
+    let Some((before, changes)) = expect else { return Ok(()) };
+    let after = read(&r.temp)?;
+    let lost = |name: &str| Err(format!("{} {name}", tr("beim Prüfen fehlte oder veränderte sich:", "missing or altered when checked:")));
+    for (i, f) in FIELDS.iter().enumerate() {
+        // The place for the year holds only the year in ID3v2.3; the day has its own frame.
+        let short = |v: &str| if matches!(i, fields::YEAR | fields::ORIGINAL_YEAR) { id3v2::year_of(v).unwrap_or(v).to_string() } else { v.to_string() };
+        let touched = changes.fields.iter().find(|(c, _)| *c == i).map(|(_, v)| v);
+        // A field can also be reached through a free name.
+        if touched.is_none() && changes.user.iter().any(|(k, _)| fields::by_key(k) == Some(i)) {
+            continue;
+        }
+        let good = match touched {
+            None => short(&after.values[i]) == short(&before.values[i]),
+            // Numbers and switches of MP4 drop what they cannot hold.
+            Some(_) if matches!(f.mp4, Mp4::Tempo | Mp4::Flag(_) | Mp4::Pair(_)) => true,
+            Some(v) => v.trim().is_empty() || !after.values[i].is_empty(),
+        };
+        if !good {
+            return lost(f.name());
+        }
+    }
+    for (k, v) in &before.user {
+        let touched = changes.user.iter().any(|(c, _)| c.eq_ignore_ascii_case(k));
+        if !touched && !after.user.iter().any(|(a, b)| a.eq_ignore_ascii_case(k) && b == v) {
+            return lost(k);
+        }
+    }
+    let pictures = match &changes.pictures {
+        None => after.pictures >= before.pictures,
+        // APE has room for only one picture of each kind.
+        Some(p) => after.kind.family() == Family::Ape || after.pictures == p.len(),
+    };
+    if pictures { Ok(()) } else { lost(tr("Bilder", "pictures")) }
+}
+
+/// Changes a copy of the file.
+fn through_copy(path: &Path, settings: &WriteSettings, expect: Expect, change: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    replace(path, settings, expect, |old, new| {
+        std::fs::copy(old, new).map_err(say)?;
+        change(new)
+    })
 }
 
 /// Stores new tags around unchanged audio. `old_front` is the size of the old ID3v2 tag.
-fn store_around(path: &Path, front: &id3v2::Tag, old_front: u64, tail: &Tail, padding: usize) -> Result<()> {
-    let head = front.to_bytes(old_front, padding);
-    if head.len() as u64 == old_front {
-        let mut file = File::options().read(true).write(true).open(path).map_err(say)?;
-        let current = tail::read(&mut file).map_err(say)?;
-        if head.is_empty() || {
-            let mut old = vec![0; head.len()];
-            file.seek(SeekFrom::Start(0)).map_err(say)?;
-            file.read_exact(&mut old).map_err(say)?;
-            old == head
-        } {
-            if current.to_bytes() == tail.to_bytes() {
-                return Ok(());
-            }
-        } else {
-            use std::io::Write;
-            file.seek(SeekFrom::Start(0)).map_err(say)?;
-            file.write_all(&head).map_err(say)?;
-        }
-        return tail.write(&mut file).map_err(say);
-    }
-    let r = Replacement::new(path)?;
-    let mut input = File::open(&r.original).map_err(say)?;
-    let mut output = File::create(&r.temp).map_err(say)?;
+fn store_around(path: &Path, front: &id3v2::Tag, old_front: u64, tail: &Tail, settings: &WriteSettings, expect: Expect) -> Result<()> {
     use std::io::Write;
-    output.write_all(&head).map_err(say)?;
-    input.seek(SeekFrom::Start(old_front)).map_err(say)?;
-    std::io::copy(&mut input.take(tail.start.saturating_sub(old_front)), &mut output).map_err(say)?;
-    output.write_all(&tail.to_bytes()).map_err(say)?;
-    drop(output);
-    r.finish()
+    let head = front.to_bytes(old_front, settings.padding);
+    let mut file = File::open(path).map_err(say)?;
+    if head.len() as u64 == old_front {
+        let mut old = vec![0; head.len()];
+        file.read_exact(&mut old).map_err(say)?;
+        if old == head && tail::read(&mut file).map_err(say)?.to_bytes() == tail.to_bytes() {
+            return Ok(());
+        }
+    }
+    drop(file);
+    replace(path, settings, expect, |old, new| {
+        let mut input = File::open(old).map_err(say)?;
+        let mut output = File::create(new).map_err(say)?;
+        output.write_all(&head).map_err(say)?;
+        input.seek(SeekFrom::Start(old_front)).map_err(say)?;
+        std::io::copy(&mut input.take(tail.start.saturating_sub(old_front)), &mut output).map_err(say)?;
+        output.write_all(&tail.to_bytes()).map_err(say)
+    })
 }
 
-fn keep_date<T>(path: &Path, on: bool, work: impl FnOnce() -> Result<T>) -> Result<T> {
-    let old = if on { std::fs::metadata(path).and_then(|m| m.modified()).ok() } else { None };
-    let out = work()?;
+/// Runs a change and looks after the date of the file.
+fn dated(path: &Path, settings: &WriteSettings, work: impl FnOnce() -> Result<()>) -> Result<()> {
+    let old = if settings.keep_date { std::fs::metadata(path).and_then(|m| m.modified()).ok() } else { None };
+    work()?;
     if let Some(t) = old {
         File::options().write(true).open(path).and_then(|f| f.set_modified(t)).map_err(say)?;
     }
-    Ok(out)
+    if let Some(u) = &settings.undo {
+        u.seal(path);
+    }
+    Ok(())
 }
 
 pub fn write(path: &Path, changes: &Changes, settings: &WriteSettings) -> Result<()> {
     if changes.is_empty() {
         return Ok(());
     }
-    keep_date(path, settings.keep_date, || write_now(path, changes, settings))
+    dated(path, settings, || write_now(path, changes, settings))
 }
 
 fn write_now(path: &Path, changes: &Changes, settings: &WriteSettings) -> Result<()> {
     let kind = Kind::of(path).ok_or_else(unknown_type)?;
+    let before = read(path)?;
+    let expect = Some((&before, changes));
     match kind.family() {
         Family::Id3 | Family::Ape => {
             let mut file = File::open(path).map_err(say)?;
@@ -893,15 +994,14 @@ fn write_now(path: &Path, changes: &Changes, settings: &WriteSettings) -> Result
             let mut tail = tail::read(&mut file).map_err(say)?;
             drop(file);
 
-            // Everything known about the file, to fill tags that are created now.
-            let before = read(path)?;
-            let mut values = before.values;
+            // Everything known about the file afterwards, whichever tag it comes from.
+            let mut values = before.values.clone();
             for (i, v) in &changes.fields {
                 values[*i] = v.clone();
             }
+            let changed = |i: usize| changes.fields.iter().any(|(c, _)| *c == i);
             let lang = language(&values);
-            let every: Vec<(usize, String)> = values.iter().cloned().enumerate().filter(|(_, v)| !v.is_empty()).collect();
-            let mut every_user = before.user;
+            let mut every_user = before.user.clone();
             for (k, v) in &changes.user {
                 every_user.retain(|(o, _)| !o.eq_ignore_ascii_case(k));
                 if !v.is_empty() {
@@ -909,31 +1009,45 @@ fn write_now(path: &Path, changes: &Changes, settings: &WriteSettings) -> Result
                 }
             }
 
+            // MP3 and AAC: ID3v2 is the tag that counts. ID3v1 and APEv2 are never added; existing
+            // ones follow, or go once their content is safe in ID3v2. In the other formats APEv2 counts.
             let is_id3 = kind.family() == Family::Id3;
-            let use_v1 = tail.id3v1.is_some() || (is_id3 && settings.id3 != Id3Mode::OnlyV2);
-            let use_v2 = old_v2.is_some() || (is_id3 && settings.id3 != Id3Mode::OnlyV1);
-            // In the "only one kind" modes the other kind stays as it is.
-            let touch_v1 = use_v1 && !(is_id3 && settings.id3 == Id3Mode::OnlyV2);
-            let touch_v2 = use_v2 && !(is_id3 && settings.id3 == Id3Mode::OnlyV1);
-            let use_ape = tail.ape.is_some() || !is_id3;
-
-            let mut v2 = old_v2.clone().unwrap_or_else(|| id3v2::Tag::new(3));
-            if touch_v2 {
-                let new = old_v2.is_none();
-                for (i, v) in if new { &every } else { &changes.fields } {
-                    set_id3v2(&mut v2, *i, v, &lang);
+            let drop_old = is_id3 && settings.remove_old;
+            let ape_pics = tail.ape.as_deref().map(ape_pictures).unwrap_or_default();
+            let new_v2 = old_v2.is_none();
+            let mut v2 = old_v2.unwrap_or_else(|| id3v2::Tag::new(settings.version.major()));
+            if is_id3 {
+                // A tag that cannot be carried over without loss keeps its version.
+                v2 = v2.in_version(settings.version.major()).unwrap_or(v2);
+            }
+            if is_id3 || !new_v2 {
+                let own = from_id3v2(&v2);
+                for (i, v) in values.iter().enumerate() {
+                    if changed(i) || (!v.is_empty() && *v != own.values[i]) {
+                        set_id3v2(&mut v2, i, v, &lang);
+                    }
                 }
-                for (k, v) in if new { &every_user } else { &changes.user } {
+                for (k, v) in &changes.user {
                     v2.set_user("TXXX", k, v);
+                }
+                if drop_old || new_v2 {
+                    // Among them the volume adjustment (ReplayGain), which many programs keep in APEv2.
+                    for (k, v) in every_user.iter().filter(|(k, _)| !own.user.iter().any(|(o, _)| o.eq_ignore_ascii_case(k))) {
+                        v2.set_user("TXXX", k, v);
+                    }
                 }
                 if let Some(p) = &changes.pictures {
                     v2.set_pictures(p);
-                } else if new && before.pictures > 0 {
-                    v2.set_pictures(&read_pictures(path)?);
+                } else if is_id3 && (drop_old || v2.picture_count() == 0) {
+                    let there = v2.pictures();
+                    let more: Vec<Pic> = ape_pics.iter().filter(|p| !there.iter().any(|t| t.data == p.data)).cloned().collect();
+                    v2.add_pictures(&more);
                 }
             }
-            if use_ape {
+
+            if !is_id3 {
                 let new = tail.ape.is_none();
+                let every: Vec<(usize, String)> = values.iter().cloned().enumerate().filter(|(_, v)| !v.is_empty()).collect();
                 for (i, v) in if new { &every } else { &changes.fields } {
                     set_ape(&mut tail, *i, v);
                 }
@@ -946,36 +1060,47 @@ fn write_now(path: &Path, changes: &Changes, settings: &WriteSettings) -> Result
                     None => None,
                 };
                 if let Some(list) = list {
-                    let items = tail.ape.get_or_insert_with(Vec::new);
-                    items.retain(|i| !(i.is_binary() && i.key.to_lowercase().starts_with("cover art")));
-                    for p in list.iter() {
-                        let key = PictureType::from_u8(p.kind).as_ape_key().unwrap_or("Cover Art (Other)").to_string();
-                        // The format allows every key only once.
-                        if items.iter().any(|i| i.key.eq_ignore_ascii_case(&key)) {
-                            continue;
+                    set_ape_pictures(tail.ape.get_or_insert_with(Vec::new), &list);
+                }
+            } else if drop_old {
+                // Whatever has no place in ID3v2 stays where it is.
+                if let Some(items) = &mut tail.ape {
+                    items.retain(|i| i.is_binary() && !is_ape_cover(i));
+                }
+            } else if let Some(own) = tail.ape.as_deref().map(from_ape) {
+                // A tag that holds nothing but the volume adjustment stays like that.
+                if own.values.iter().any(|v| !v.is_empty()) {
+                    for (i, v) in values.iter().enumerate() {
+                        if changed(i) || (!own.values[i].is_empty() && own.values[i] != *v) {
+                            set_ape(&mut tail, i, v);
                         }
-                        let mut value = p.description.as_bytes().to_vec();
-                        value.push(0);
-                        value.extend_from_slice(&p.data);
-                        items.push(ApeItem { key, flags: 2, value });
                     }
                 }
-                if tail.ape.as_ref().is_some_and(Vec::is_empty) {
-                    tail.ape = None;
+                for (k, v) in changes.user.iter().filter(|(k, _)| own.user.iter().any(|(o, _)| o.eq_ignore_ascii_case(k))) {
+                    tail.set_ape(k, v);
+                }
+                if let (Some(p), false, Some(items)) = (&changes.pictures, ape_pics.is_empty(), &mut tail.ape) {
+                    set_ape_pictures(items, p);
                 }
             }
-            if touch_v1 {
-                let new = tail.id3v1.is_none();
-                let t = tail.id3v1.get_or_insert_with(|| Id3v1 { genre: 255, ..Default::default() });
-                for (i, v) in if new { &every } else { &changes.fields } {
-                    set_id3v1(t, *i, v);
+            if tail.ape.as_ref().is_some_and(Vec::is_empty) {
+                tail.ape = None;
+            }
+
+            if drop_old {
+                tail.id3v1 = None;
+            } else if let Some(t) = &mut tail.id3v1 {
+                for i in BASIC {
+                    if changed(i) || (!values[i].is_empty() && fits_id3v1(i, &values[i])) {
+                        set_id3v1(t, i, &values[i]);
+                    }
                 }
             }
-            if changes.fields.iter().any(|(i, _)| *i == fields::LYRICS) && (touch_v2 || use_ape) {
+            if changed(fields::LYRICS) {
                 // The new text is in the main tag; the old block would contradict it.
                 tail.lyrics3 = None;
             }
-            store_around(path, &v2, old_front, &tail, settings.padding)
+            store_around(path, &v2, old_front, &tail, settings, expect)
         }
         Family::Vorbis => {
             let mut f = Ogg::open(path, kind)?;
@@ -989,7 +1114,7 @@ fn write_now(path: &Path, changes: &Changes, settings: &WriteSettings) -> Result
             if let Some(p) = &changes.pictures {
                 f.set_pictures(p)?;
             }
-            through_copy(path, |copy| f.save(copy))
+            through_copy(path, settings, expect, |copy| f.save(copy))
         }
         Family::Mp4 => {
             let mut f = open_mp4(path)?;
@@ -1005,7 +1130,7 @@ fn write_now(path: &Path, changes: &Changes, settings: &WriteSettings) -> Result
                 list.iter().for_each(|p| tag.insert_picture(to_picture(p)));
             }
             f.set_ilst(tag);
-            through_copy(path, |copy| f.save_to_path(copy, WriteOptions::new()).map_err(say))
+            through_copy(path, settings, expect, |copy| f.save_to_path(copy, WriteOptions::new()).map_err(say))
         }
     }
 }
@@ -1013,7 +1138,7 @@ fn write_now(path: &Path, changes: &Changes, settings: &WriteSettings) -> Result
 /// Removes whole tags; `which` is in the order of `TAG_NAMES`.
 pub fn remove_tags(path: &Path, which: [bool; 6], settings: &WriteSettings) -> Result<()> {
     let kind = Kind::of(path).ok_or_else(unknown_type)?;
-    keep_date(path, settings.keep_date, || match kind.family() {
+    dated(path, settings, || match kind.family() {
         Family::Id3 | Family::Ape => {
             let mut file = File::open(path).map_err(say)?;
             let mut v2 = id3v2::read(&mut file).map_err(say)?.unwrap_or_else(|| id3v2::Tag::new(3));
@@ -1032,13 +1157,13 @@ pub fn remove_tags(path: &Path, which: [bool; 6], settings: &WriteSettings) -> R
             if which[V2] {
                 v2.frames.clear();
             }
-            store_around(path, &v2, old_front, &tail, settings.padding)
+            store_around(path, &v2, old_front, &tail, settings, None)
         }
         Family::Vorbis if which[VORBIS] => {
             let mut f = Ogg::open(path, kind)?;
             f.set_pictures(&[])?;
             f.comments_mut().take_items().for_each(drop);
-            through_copy(path, |copy| {
+            through_copy(path, settings, None, |copy| {
                 if kind == Kind::Flac {
                     // An empty list is skipped when saving, so the block is removed by name.
                     return lofty::tag::TagType::VorbisComments.remove_from_path(copy, WriteOptions::new()).map_err(say);
@@ -1047,7 +1172,7 @@ pub fn remove_tags(path: &Path, which: [bool; 6], settings: &WriteSettings) -> R
             })
         }
         Family::Mp4 if which[MP4] => {
-            through_copy(path, |copy| lofty::tag::TagType::Mp4Ilst.remove_from_path(copy, WriteOptions::new()).map_err(say))
+            through_copy(path, settings, None, |copy| lofty::tag::TagType::Mp4Ilst.remove_from_path(copy, WriteOptions::new()).map_err(say))
         }
         _ => Ok(()),
     })
@@ -1055,7 +1180,7 @@ pub fn remove_tags(path: &Path, which: [bool; 6], settings: &WriteSettings) -> R
 
 /// Writes the ID3v2 tag again with the given padding.
 pub fn reset_padding(path: &Path, settings: &WriteSettings) -> Result<()> {
-    keep_date(path, settings.keep_date, || {
+    dated(path, settings, || {
         let mut file = File::open(path).map_err(say)?;
         let Some(v2) = id3v2::read(&mut file).map_err(say)? else { return Ok(()) };
         let tail = tail::read(&mut file).map_err(say)?;
@@ -1064,16 +1189,15 @@ pub fn reset_padding(path: &Path, settings: &WriteSettings) -> Result<()> {
         if head.len() as u64 == v2.total {
             return Ok(());
         }
-        let r = Replacement::new(path)?;
-        let mut input = File::open(&r.original).map_err(say)?;
-        let mut output = File::create(&r.temp).map_err(say)?;
-        use std::io::Write;
-        output.write_all(&head).map_err(say)?;
-        input.seek(SeekFrom::Start(v2.total)).map_err(say)?;
-        std::io::copy(&mut input.take(tail.start - v2.total), &mut output).map_err(say)?;
-        output.write_all(&tail.to_bytes()).map_err(say)?;
-        drop(output);
-        r.finish()
+        replace(path, settings, None, |old, new| {
+            use std::io::Write;
+            let mut input = File::open(old).map_err(say)?;
+            let mut output = File::create(new).map_err(say)?;
+            output.write_all(&head).map_err(say)?;
+            input.seek(SeekFrom::Start(v2.total)).map_err(say)?;
+            std::io::copy(&mut input.take(tail.start - v2.total), &mut output).map_err(say)?;
+            output.write_all(&tail.to_bytes()).map_err(say)
+        })
     })
 }
 
@@ -1091,23 +1215,23 @@ pub fn sync_id3(path: &Path, direction: Sync, only_empty: bool, remove_source: b
     if Kind::of(path).map(Kind::family) != Some(Family::Id3) {
         return Ok(());
     }
-    keep_date(path, settings.keep_date, || {
+    dated(path, settings, || {
         let mut file = File::open(path).map_err(say)?;
         let old = id3v2::read(&mut file).map_err(say)?;
         let old_front = old.as_ref().map_or(0, |t| t.total);
         let mut tail = tail::read(&mut file).map_err(say)?;
         drop(file);
-        let mut v2 = old.clone().unwrap_or_else(|| id3v2::Tag::new(3));
+        let mut v2 = old.clone().unwrap_or_else(|| id3v2::Tag::new(settings.version.major()));
+        v2 = v2.in_version(settings.version.major()).unwrap_or(v2);
         let new_values = from_id3v2(&v2).values;
         let old_values = from_id3v1(&tail.id3v1.clone().unwrap_or(Id3v1 { genre: 255, ..Default::default() })).values;
-        let basic = [fields::TITLE, fields::ARTIST, fields::ALBUM, fields::YEAR, fields::COMMENT, fields::TRACK, fields::GENRE];
         match direction {
             Sync::OldToNew => {
                 if tail.id3v1.is_none() {
                     return Ok(());
                 }
                 let lang = language(&new_values);
-                for i in basic {
+                for i in BASIC {
                     if !old_values[i].is_empty() && (!only_empty || new_values[i].is_empty()) {
                         set_id3v2(&mut v2, i, &old_values[i], &lang);
                     }
@@ -1121,7 +1245,7 @@ pub fn sync_id3(path: &Path, direction: Sync, only_empty: bool, remove_source: b
                     return Ok(());
                 }
                 let t = tail.id3v1.get_or_insert_with(|| Id3v1 { genre: 255, ..Default::default() });
-                for i in basic {
+                for i in BASIC {
                     if !new_values[i].is_empty() && (!only_empty || old_values[i].is_empty()) {
                         set_id3v1(t, i, &new_values[i]);
                     }
@@ -1131,7 +1255,7 @@ pub fn sync_id3(path: &Path, direction: Sync, only_empty: bool, remove_source: b
                 }
             }
         }
-        store_around(path, &v2, old_front, &tail, settings.padding)
+        store_around(path, &v2, old_front, &tail, settings, None)
     })
 }
 
@@ -1247,7 +1371,10 @@ pub mod tests {
         let p = dir.join("a.mp3");
         remove_tags(&p, [true; 6], &WriteSettings::default()).unwrap();
         let title = Changes { fields: vec![(fields::TITLE, "Alt".into()), (fields::TRACK, "4/9".into())], ..Default::default() };
-        write(&p, &title, &WriteSettings { id3: Id3Mode::OnlyV1, ..Default::default() }).unwrap();
+        write(&p, &title, &WriteSettings::default()).unwrap();
+        // ID3v1 comes only by an express command.
+        assert_eq!(read(&p).unwrap().tags, [false, false, true, false, false, false]);
+        sync_id3(&p, Sync::NewToOld, false, true, &WriteSettings::default()).unwrap();
         let r = read(&p).unwrap();
         assert_eq!((r.tags[V1], r.tags[V2]), (true, false));
         assert_eq!(r.values[fields::TRACK], "4");
@@ -1257,6 +1384,160 @@ pub mod tests {
         assert_eq!(r.values[fields::TITLE], "Alt");
         reset_padding(&p, &WriteSettings { padding: 1000, ..Default::default() }).unwrap();
         assert_eq!(read(&p).unwrap().values[fields::TITLE], "Alt");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Puts tags around the sound of an MP3 file.
+    fn dress(p: &Path, front: &id3v2::Tag, tail: Tail) {
+        let mut f = File::open(p).unwrap();
+        let from = id3v2::size_at_start(&mut f).unwrap();
+        let old = tail::read(&mut f).unwrap();
+        let mut out = front.to_bytes(0, 100);
+        f.seek(SeekFrom::Start(from)).unwrap();
+        f.take(old.start - from).read_to_end(&mut out).unwrap();
+        out.extend(tail.to_bytes());
+        std::fs::write(p, out).unwrap();
+    }
+
+    fn parts(p: &Path) -> (id3v2::Tag, Tail) {
+        let mut f = File::open(p).unwrap();
+        (id3v2::read(&mut f).unwrap().unwrap(), tail::read(&mut f).unwrap())
+    }
+
+    #[test]
+    fn old_tags_of_mp3_follow_or_go() {
+        let (dir, _) = samples("old");
+        let p = dir.join("a.mp3");
+        let picture = |n: u8| Pic { kind: n, mime: "image/png".into(), description: String::new(), data: [PNG, &[n]].concat() };
+        let mut front = id3v2::Tag::new(4);
+        front.set_text("TIT2", "Neu");
+        front.set_date("1987-05-31");
+        front.set_pictures(&[picture(4)]);
+        front.frames.push(id3v2::Frame { id: *b"UFID", flags: [0; 2], data: vec![b'x', 0, 1, 2] });
+        let mut tail = Tail { id3v1: Some(Id3v1 { title: "Alt".into(), artist: "Nur alt".into(), genre: 17, ..Default::default() }), ..Default::default() };
+        for (k, v) in [("Title", "Auch alt"), ("Composer", "Nur APE"), ("REPLAYGAIN_TRACK_GAIN", "-7.10 dB"), ("MP3GAIN_MINMAX", "089,196")] {
+            tail.set_ape(k, v);
+        }
+        let items = tail.ape.as_mut().unwrap();
+        set_ape_pictures(items, &[picture(3)]);
+        items.push(ApeItem { key: "Fremd".into(), flags: 2, value: vec![0, 1, 2] });
+        dress(&p, &front, tail);
+        let bytes = std::fs::read(&p).unwrap();
+        let sum = crate::audio::checksum(&p).unwrap();
+        let change = Changes { fields: vec![(fields::ALBUM, "Größe 東京".into())], ..Default::default() };
+
+        // Kept in step.
+        let undo = Arc::new(Undo::new());
+        write(&p, &change, &WriteSettings { undo: Some(undo.clone()), ..Default::default() }).unwrap();
+        let (v2, tail) = parts(&p);
+        assert_eq!(v2.major, 3);
+        assert_eq!(["TIT2", "TPE1", "TCOM", "TALB", "TYER", "TDAT", "TCON"].map(|id| v2.text(id).unwrap()), ["Neu", "Nur alt", "Nur APE", "Größe 東京", "1987", "3105", "Rock"]);
+        assert!(v2.frames.iter().any(|f| &f.id == b"UFID" && f.data == [b'x', 0, 1, 2]));
+        let v1 = tail.id3v1.unwrap();
+        assert_eq!((v1.title.as_str(), v1.artist.as_str(), v1.genre), ("Neu", "Nur alt", 17));
+        let ape = from_ape(tail.ape.as_ref().unwrap());
+        assert_eq!([fields::TITLE, fields::ALBUM].map(|f| ape.values[f].as_str()), ["Neu", "Größe 東京"]);
+        assert_eq!(ape.user.len(), 2);
+
+        // Taken back, byte for byte.
+        undo.entries()[0].restore().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
+
+        // Removed; nothing in them gets lost.
+        write(&p, &change, &WriteSettings { remove_old: true, version: Id3Version::V24, ..Default::default() }).unwrap();
+        let (v2, tail) = parts(&p);
+        assert_eq!((v2.major, v2.text("TDRC").unwrap().as_str()), (4, "1987-05-31"));
+        assert!(tail.id3v1.is_none());
+        assert_eq!(tail.ape.unwrap().iter().map(|i| i.key.as_str()).collect::<Vec<_>>(), ["Fremd"]);
+        assert_eq!(v2.text("TPE1").unwrap(), "Nur alt");
+        assert_eq!(v2.user("TXXX"), [("REPLAYGAIN_TRACK_GAIN".to_string(), "-7.10 dB".to_string()), ("MP3GAIN_MINMAX".to_string(), "089,196".to_string())]);
+        assert_eq!(v2.pictures().iter().map(|p| p.kind).collect::<Vec<_>>(), [4, 3]);
+        assert_eq!(crate::audio::checksum(&p).unwrap(), sum);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_change_can_be_taken_back() {
+        let (dir, files) = samples("undo");
+        for p in &files {
+            let first = std::fs::read(p).unwrap();
+            let undo = Arc::new(Undo::new());
+            let ws = WriteSettings { undo: Some(undo.clone()), ..Default::default() };
+            let big = Pic { kind: 3, mime: "image/png".into(), description: String::new(), data: PNG.repeat(4000) };
+            let changes = Changes { fields: vec![(fields::TITLE, "Größe".into())], user: vec![("Eigenes".into(), "1".into())], pictures: Some(vec![big]) };
+            write(p, &changes, &ws).unwrap_or_else(|e| panic!("{} {e}", p.display()));
+            let second = std::fs::read(p).unwrap_or_else(|e| panic!("{} {e}", p.display()));
+            remove_tags(p, [true; 6], &ws).unwrap();
+            assert_ne!(std::fs::read(p).unwrap(), second);
+            let steps = undo.entries();
+            assert_eq!(steps.len(), 2, "{}", p.display());
+            // The sound is not stored a second time.
+            assert!(undo.bytes() < 3 * PNG.len() as u64 * 4000 + 20_000, "{} {}", p.display(), undo.bytes());
+            steps[1].restore().unwrap();
+            assert_eq!(std::fs::read(p).unwrap(), second, "{}", p.display());
+            // The state in between is sealed for the first step only if nothing else touched the file.
+            undo.seal(p);
+            undo.entries()[0].restore().unwrap();
+            assert_eq!(std::fs::read(p).unwrap(), first, "{}", p.display());
+
+            write(p, &changes, &ws).unwrap();
+            let mut foreign = std::fs::read(p).unwrap();
+            foreign.push(0);
+            std::fs::write(p, &foreign).unwrap();
+            assert!(undo.entries().last().unwrap().restore().is_err());
+            assert_eq!(std::fs::read(p).unwrap(), foreign);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files.len(), "something was left behind");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_with_other_sound_is_never_accepted() {
+        let (dir, files) = samples("sound");
+        for p in &files {
+            let first = std::fs::read(p).unwrap();
+            // The last byte of the sound; what follows it are tags or lists of places.
+            let (from, len) = *crate::audio::ranges(p).unwrap().last().unwrap();
+            let e = through_copy(p, &WriteSettings::default(), None, |copy| {
+                let mut b = first.clone();
+                b[(from + len - 1) as usize] ^= 1;
+                std::fs::write(copy, b).map_err(say)
+            });
+            assert!(e.is_err(), "{}", p.display());
+            assert_eq!(std::fs::read(p).unwrap(), first);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn foreign_parts_of_flac_and_mp4_stay() {
+        let (dir, _) = samples("foreign");
+        let title = Changes { fields: vec![(fields::TITLE, "Größe".into())], ..Default::default() };
+        // FLAC: a block of another program and a cue sheet behind the first block.
+        let p = dir.join("a.flac");
+        let mut b = std::fs::read(&p).unwrap();
+        let app = [&[2u8, 0, 0, 8][..], b"TESTwxyz"].concat();
+        b.splice(42..42, app.iter().copied());
+        std::fs::write(&p, &b).unwrap();
+        write(&p, &title, &WriteSettings::default()).unwrap();
+        let after = std::fs::read(&p).unwrap();
+        assert_eq!(after[8..42], b[8..42], "stream info");
+        assert!(after.windows(app.len() - 4).any(|w| w == &app[4..]), "foreign block lost");
+
+        // MP4: items this program does not know.
+        let p = dir.join("a.m4a");
+        let mut f = open_mp4(&p).unwrap();
+        let mut tag = f.remove_ilst().unwrap_or_default();
+        tag.insert(Atom::new(AtomIdent::Fourcc(*b"stik"), AtomData::Unknown { code: DataType::BeSignedInteger, data: vec![9] }));
+        tag.insert(Atom::new(AtomIdent::Fourcc(*b"zzzz"), AtomData::Unknown { code: DataType::Reserved, data: vec![1, 2, 3] }));
+        let own = AtomIdent::Freeform { mean: Cow::Borrowed("org.example"), name: Cow::Borrowed("Eigen") };
+        tag.insert(Atom::new(own.clone(), AtomData::UTF8("bleibt".into())));
+        f.set_ilst(tag);
+        f.save_to_path(&p, WriteOptions::new()).unwrap();
+        write(&p, &title, &WriteSettings::default()).unwrap();
+        let f = open_mp4(&p).unwrap();
+        for id in [AtomIdent::Fourcc(*b"stik"), AtomIdent::Fourcc(*b"zzzz"), own] {
+            assert!(f.ilst().unwrap().get(&id).is_some(), "{id:?} lost");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

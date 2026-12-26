@@ -4,12 +4,12 @@ use eframe::egui::{self, RichText, Ui};
 
 use super::colors;
 use super::{caption, pick_folder};
-use crate::app::{App, ConvertState, Dialog};
+use crate::app::{App, ConvertState, Dialog, PreviewLine, What};
 use crate::convert::{self, SourceAfter, Tool};
 use crate::fields::{self, FIELDS};
 use crate::i18n::tr;
 use crate::settings::Column;
-use crate::tags::{Id3Mode, TAG_NAMES};
+use crate::tags::{Id3Version, TAG_NAMES};
 use crate::text::{self, Case, Illegal, PadRules, SplitMode, Step, Task};
 use crate::vars;
 
@@ -26,6 +26,7 @@ impl App {
             Dialog::About => (tr("Über Consigliere", "About Consigliere"), [400.0, 170.0]),
             Dialog::Convert(_) => (tr("Umwandeln", "Convert"), [600.0, 480.0]),
             Dialog::RemoveTags(_) => (tr("Tags entfernen", "Remove tags"), [360.0, 240.0]),
+            Dialog::Preview { .. } => (tr("Vorschau der Änderungen", "Preview of the changes"), [860.0, 520.0]),
             Dialog::Import { .. } => (tr("Tabelle einlesen", "Import table"), [560.0, 460.0]),
             Dialog::Properties(_) => (tr("Eigenschaften", "Properties"), [480.0, 380.0]),
             Dialog::Confirm { .. } => (tr("Bitte bestätigen", "Please confirm"), [420.0, 130.0]),
@@ -48,6 +49,7 @@ impl App {
                     Dialog::About => about(ui),
                     Dialog::Convert(c) => self.convert_view(ui, c),
                     Dialog::RemoveTags(which) => self.remove_tags(ui, which),
+                    Dialog::Preview { lines, what } => self.preview(ui, lines, *what),
                     Dialog::Import { head, rows, map } => self.import_view(ui, head, rows, map),
                     Dialog::Properties(row) => self.properties(ui, *row),
                     Dialog::Confirm { text, yes } => {
@@ -169,19 +171,76 @@ impl App {
         for (on, name) in which.iter_mut().zip(TAG_NAMES) {
             ui.checkbox(on, name);
         }
-        ui.label(RichText::new(tr("Das lässt sich nicht rückgängig machen.", "This cannot be undone.")).color(colors::bad()));
+        ui.label(RichText::new(tr("„Rückgängig“ geht, bis das Programm beendet wird.", "\"Undo\" works until the program is closed.")).weak());
         let mut stay = true;
         ui.horizontal(|ui| {
             let ready = which.contains(&true) && n > 0 && !self.busy();
             if ui.add_enabled(ready, egui::Button::new(tr("Entfernen", "Remove"))).clicked() {
-                let (which, ws) = (*which, self.write_settings());
-                self.each_file(ui.ctx(), tr("Dateien aktualisieren", "Updating files"), move |p| crate::tags::remove_tags(p, which, &ws));
+                let which = *which;
+                self.each_file(ui.ctx(), tr("Dateien aktualisieren", "Updating files"), move |p, ws| crate::tags::remove_tags(p, which, ws));
                 stay = false;
             }
             if ui.button(tr("Abbrechen", "Cancel")).clicked() {
                 stay = false;
             }
         });
+        stay
+    }
+
+    fn preview(&mut self, ui: &mut Ui, lines: &mut Vec<PreviewLine>, what: What) -> bool {
+        use egui_extras::{Column as Width, TableBuilder};
+        let mut stay = true;
+        let files = lines.chunk_by(|a, b| a.path == b.path).count();
+        ui.label(format!("{} {} {files} {}", lines.len(), tr("Änderungen in", "changes in"), tr("Dateien. Noch ist nichts gespeichert.", "files. Nothing is saved yet.")));
+        egui::Panel::bottom("preview buttons").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.busy(), egui::Button::new(tr("💾 Speichern", "💾 Save"))).clicked() {
+                    // The list can be changed while this window is open.
+                    let now = self.preview_lines(what);
+                    if now == *lines {
+                        self.save(ui.ctx(), what);
+                        stay = false;
+                    } else {
+                        *lines = now;
+                        self.status = tr("Die Liste hat sich geändert. Bitte die Vorschau noch einmal prüfen.", "The list has changed. Please check the preview again.").into();
+                    }
+                }
+                if ui.button(tr("Abbrechen", "Cancel")).clicked() {
+                    stay = false;
+                }
+                ui.checkbox(&mut self.s.preview, tr("Bei mehreren Dateien immer zeigen", "Always show for several files"));
+            });
+        });
+        let w = ui.available_width();
+        TableBuilder::new(ui)
+            .striped(true)
+            .auto_shrink(false)
+            .column(Width::initial(w * 0.27).clip(true).resizable(true))
+            .column(Width::initial(w * 0.15).clip(true).resizable(true))
+            .column(Width::initial(w * 0.26).clip(true).resizable(true))
+            .column(Width::remainder().clip(true))
+            .header(20.0, |mut h| {
+                for t in [tr("Datei", "File"), tr("Feld", "Field"), tr("Bisher", "Before"), tr("Neu", "New")] {
+                    h.col(|ui| {
+                        ui.strong(t);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(19.0, lines.len(), |mut row| {
+                    let i = row.index();
+                    let l = &lines[i];
+                    let first = i == 0 || lines[i - 1].path != l.path;
+                    let file = if first { l.path.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { String::new() };
+                    let new = if l.new.is_empty() { RichText::new(tr("(leer)", "(empty)")).color(colors::bad()) } else { RichText::new(&l.new).strong() };
+                    for t in [RichText::new(file), RichText::new(&l.field), RichText::new(&l.old).weak(), new] {
+                        row.col(|ui| {
+                            ui.add(egui::Label::new(t).truncate());
+                        });
+                    }
+                });
+            });
         stay
     }
 
@@ -474,9 +533,20 @@ impl App {
             }
             3 => {
                 caption(ui, tr("MP3 und AAC speichern mit", "MP3 and AAC are saved with"));
-                ui.radio_value(&mut s.id3, Id3Mode::Both, tr("ID3v1 und ID3v2", "ID3v1 and ID3v2"));
-                ui.radio_value(&mut s.id3, Id3Mode::OnlyV2, tr("nur ID3v2 (ID3v1 bleibt, wie es ist)", "ID3v2 only (ID3v1 stays as it is)"));
-                ui.radio_value(&mut s.id3, Id3Mode::OnlyV1, tr("nur ID3v1 (ID3v2 bleibt, wie es ist)", "ID3v1 only (ID3v2 stays as it is)"));
+                ui.radio_value(&mut s.id3_version, Id3Version::V23, tr("ID3v2.3 (UTF-16), passt für fast alle Geräte", "ID3v2.3 (UTF-16), fits almost every device"));
+                ui.radio_value(&mut s.id3_version, Id3Version::V24, "ID3v2.4 (UTF-8)");
+                caption(ui, tr("Alte Tags in MP3 und AAC (ID3v1, APEv2)", "Old tags in MP3 and AAC (ID3v1, APEv2)"));
+                ui.radio_value(&mut s.remove_old_tags, false, tr("vorhandene beim Speichern mitführen", "keep existing ones in step when saving"));
+                ui.radio_value(&mut s.remove_old_tags, true, tr("beim Speichern entfernen, Inhalt und ReplayGain vorher übernehmen", "remove when saving, after taking over content and ReplayGain"));
+                caption(ui, tr("Titelbilder", "Covers"));
+                ui.horizontal(|ui| {
+                    ui.label(tr("Neue Titelbilder als JPEG, höchstens", "New covers as JPEG, at most"));
+                    ui.add(egui::DragValue::new(&mut s.cover_max).range(100..=5000).suffix(" px"));
+                    ui.label(tr("breit und hoch", "wide and high"));
+                });
+                ui.checkbox(&mut s.cover_file, tr("Zusätzlich cover.jpg in den Albumordner schreiben", "Also write cover.jpg to the album folder"));
+                caption(ui, tr("Speichern", "Saving"));
+                ui.checkbox(&mut s.preview, tr("Vorschau zeigen, wenn mehrere Dateien geändert werden", "Show a preview when several files are changed"));
                 ui.horizontal(|ui| {
                     ui.label(tr("Luft hinter ID3v2", "Padding after ID3v2"));
                     ui.add(egui::DragValue::new(&mut s.padding).range(0..=1_000_000).suffix(" Byte"));

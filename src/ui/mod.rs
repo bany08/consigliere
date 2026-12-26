@@ -144,9 +144,11 @@ impl App {
                         }
                     }
                     ui.separator();
-                    let undo = egui::Button::new(tr("Letztes Umbenennen rückgängig", "Undo last renaming"));
-                    if ui.add_enabled(!self.undo.is_empty(), undo).clicked() {
-                        self.undo_rename();
+                    let name = tr("Rückgängig", "Undo");
+                    let name = self.undo.last().map_or(name.to_string(), |s| format!("{name}: {}", s.title));
+                    let button = egui::Button::new(name).shortcut_text(tr("Strg+Z", "Ctrl+Z"));
+                    if ui.add_enabled(!self.undo.is_empty(), button).clicked() {
+                        self.undo_last(&ctx);
                     }
                 });
                 if ui.button(tr("Einstellungen …", "Options …")).clicked() {
@@ -306,6 +308,10 @@ impl App {
                         self.update(&ctx, What::Names);
                     }
                 });
+                let hint = tr("Die letzte Änderung an den Dateien zurücknehmen (Strg+Z)", "Take back the latest change to the files (Ctrl+Z)");
+                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new(tr("⟲ Rückgängig", "⟲ Undo"))).on_hover_text(hint).clicked() {
+                    self.undo_last(&ctx);
+                }
                 ui.separator();
                 self.tools_menu(ui, &ctx);
                 if ui.button("🌐 Online").on_hover_text(tr("Albumdaten bei MusicBrainz suchen", "Search album data at MusicBrainz")).clicked() {
@@ -356,8 +362,7 @@ impl App {
                 self.dialog = Some(Dialog::RemoveTags([false; 6]));
             }
             if ui.button(tr("Luft hinter ID3v2 neu setzen", "Reset ID3v2 padding")).clicked() {
-                let ws = self.write_settings();
-                self.each_file(ctx, tr("Dateien aktualisieren", "Updating files"), move |p| crate::tags::reset_padding(p, &ws));
+                self.each_file(ctx, tr("Dateien aktualisieren", "Updating files"), crate::tags::reset_padding);
             }
             ui.separator();
             if ui.button(tr("Bilder neben die Musik speichern", "Export pictures")).clicked() {
@@ -425,6 +430,10 @@ impl App {
         }
         if hit(Modifiers::COMMAND, Key::E) {
             self.show_filter = !self.show_filter;
+        }
+        // In a text field these keys take back typing.
+        if !ctx.egui_wants_keyboard_input() && hit(Modifiers::COMMAND, Key::Z) {
+            self.undo_last(ctx);
         }
         if self.page != Page::Edit || self.busy() {
             return;

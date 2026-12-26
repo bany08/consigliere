@@ -18,11 +18,15 @@ use crate::online::{self, Album, Release};
 use crate::settings::{self, Column, Settings};
 use crate::tags::{self, Changes, FileData, Pic, Sync, WriteSettings};
 use crate::vars::{self, ForName, Source};
-use crate::{clip, convert, dup, text};
+use crate::undo::Undo;
+use crate::{clip, convert, cover, dup, text};
 
 #[derive(Clone)]
 pub enum PicChange {
+    /// These pictures and no others.
     Replace(Vec<Pic>),
+    /// Takes the place of pictures of the same kind; all others stay.
+    Swap(Pic),
     Append(Pic),
 }
 
@@ -31,6 +35,13 @@ impl PicChange {
     fn pictures(&self, file: &Path) -> Result<Vec<Pic>, String> {
         match self {
             PicChange::Replace(p) => Ok(p.clone()),
+            PicChange::Swap(p) => {
+                let mut all = tags::read_pictures(file)?;
+                all.retain(|o| o.kind != p.kind);
+                // Some players show the first picture, whatever its kind.
+                all.insert(if p.kind == cover::FRONT { 0 } else { all.len() }, p.clone());
+                Ok(all)
+            }
             PicChange::Append(p) => {
                 let mut all = tags::read_pictures(file)?;
                 all.push(p.clone());
@@ -74,6 +85,46 @@ impl Row {
             user,
             pictures,
         })
+    }
+
+    /// Everything "Update" would change in this file.
+    fn preview(&self, name: Option<&Path>, removes_old: bool) -> Vec<PreviewLine> {
+        let mut lines = Vec::new();
+        let mut add = |field: &str, old: &str, new: &str| {
+            lines.push(PreviewLine { path: self.data.path.clone(), field: field.to_string(), old: old.to_string(), new: new.to_string() });
+        };
+        for (i, (old, new)) in self.data.values.iter().zip(&self.values).enumerate().filter(|(_, (a, b))| a != b) {
+            add(fields::FIELDS[i].name(), old, new);
+        }
+        let value = |list: &[(String, String)], key: &str| list.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).unwrap_or_default();
+        for (k, old) in &self.data.user {
+            if value(&self.user, k) != *old {
+                add(k, old, &value(&self.user, k));
+            }
+        }
+        for (k, new) in self.user.iter().filter(|(k, _)| !self.data.user.iter().any(|(o, _)| o == k)) {
+            add(k, "", new);
+        }
+        if let Some(p) = &self.pics {
+            let new = match p {
+                PicChange::Replace(p) if p.is_empty() => tr("alle entfernt", "all removed").to_string(),
+                PicChange::Replace(p) => p.len().to_string(),
+                PicChange::Swap(p) if p.kind == cover::FRONT => tr("neues Titelbild, andere Bilder bleiben", "new front cover, other pictures stay").into(),
+                PicChange::Swap(_) => tr("neues Bild, Bilder anderer Art bleiben", "new picture, other kinds stay").into(),
+                PicChange::Append(_) => tr("ein Bild mehr", "one more picture").into(),
+            };
+            add(tr("Bilder", "Pictures"), &self.data.pictures.to_string(), &new);
+        }
+        let old: Vec<&str> = [0, 4].into_iter().filter(|&n| self.data.tags[n]).map(|n| tags::TAG_NAMES[n]).collect();
+        if removes_old && self.tags_changed() && self.data.kind.is_id3() && !old.is_empty() {
+            add(tr("Alte Tags", "Old tags"), &old.join(", "), tr("entfernt, Inhalt wird übernommen", "removed, their content is kept"));
+        }
+        if let Some(n) = name {
+            let base = self.data.path.parent().unwrap_or(Path::new(""));
+            let short = |p: &Path| p.strip_prefix(base).unwrap_or(p).to_string_lossy().into_owned();
+            add(tr("Dateiname", "Filename"), &short(&self.data.path), &short(n));
+        }
+        lines
     }
 
     /// The field with the year for an excerpt: the original year counts, if the song has one.
@@ -142,6 +193,8 @@ pub enum Msg {
     Genre(PathBuf, &'static str),
     Scanned(Vec<FileData>),
     Updated(usize, Result<Box<FileData>, String>, Option<(PathBuf, PathBuf)>),
+    /// A file that is not in the list looks as before.
+    Restored(Box<FileData>),
     Duplicates(Vec<FileData>, Vec<Vec<usize>>),
     Plans(Vec<Plan>),
     Restructured(Vec<(PathBuf, PathBuf, Result<(), String>)>),
@@ -276,6 +329,12 @@ fn collect(folder: &Path, deep: bool, file_type: usize, masks: &str) -> Vec<Path
     v
 }
 
+/// How many albums the songs in a folder belong to.
+fn albums_in(folder: &Path) -> usize {
+    let songs = collect(folder, false, 0, "");
+    songs.iter().filter_map(|p| tags::read(p).ok()).map(|f| f.values[fields::ALBUM].trim().to_lowercase()).collect::<HashSet<_>>().len()
+}
+
 // ------------------------------------------------------------ state
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -380,6 +439,27 @@ pub struct ConvertState {
     pub edit: bool,
 }
 
+/// One line of the preview.
+#[derive(Clone, PartialEq, Debug)]
+pub struct PreviewLine {
+    pub path: PathBuf,
+    pub field: String,
+    pub old: String,
+    pub new: String,
+}
+
+/// One action that can be taken back.
+pub struct UndoStep {
+    pub title: &'static str,
+    /// Old and new path.
+    moves: Vec<(PathBuf, PathBuf)>,
+    files: Option<Arc<Undo>>,
+}
+
+/// Limits for what is kept to take actions back; the latest one always stays.
+const UNDO_STEPS: usize = 20;
+const UNDO_BYTES: u64 = 2_000_000_000;
+
 pub enum Dialog {
     Options(usize),
     Workflow,
@@ -389,6 +469,7 @@ pub enum Dialog {
     About,
     Convert(ConvertState),
     RemoveTags([bool; 6]),
+    Preview { lines: Vec<PreviewLine>, what: What },
     Import { head: Vec<String>, rows: Vec<Vec<String>>, map: Vec<Option<usize>> },
     Confirm { text: String, yes: Confirmed },
     Properties(usize),
@@ -429,8 +510,10 @@ pub struct App {
     pub template_pic: Option<Pic>,
     pub template_pic_on: bool,
     pub template_pic_append: bool,
-    pub undo: Vec<Vec<(PathBuf, PathBuf)>>,
+    pub undo: Vec<UndoStep>,
     pub renamed_now: Vec<(PathBuf, PathBuf)>,
+    /// What the running job keeps of changed files.
+    undo_now: Option<Arc<Undo>>,
     pub folders: HashMap<PathBuf, Vec<PathBuf>>,
     pub goto: String,
     pub reveal: bool,
@@ -494,6 +577,7 @@ impl App {
             template_pic_append: false,
             undo: Vec::new(),
             renamed_now: Vec::new(),
+            undo_now: None,
             folders: HashMap::new(),
             reveal: true,
             online: OnlineState::default(),
@@ -724,38 +808,82 @@ impl App {
                 changed += 1;
             }
             if let (true, Some(p)) = (self.template_pic_on, &self.template_pic) {
-                row.pics = Some(if self.template_pic_append { PicChange::Append(p.clone()) } else { PicChange::Replace(vec![p.clone()]) });
+                row.pics = Some(if self.template_pic_append { PicChange::Append(p.clone()) } else { PicChange::Swap(p.clone()) });
                 row.result = None;
             }
         }
         self.status = format!("{changed} {}", tr("Zeilen geändert, noch nicht gespeichert", "rows changed, not saved yet"));
     }
 
-    pub fn update(&mut self, ctx: &egui::Context, what: What) {
-        if self.busy() {
-            return;
-        }
-        self.finish_edit();
-        self.number_rows();
-        let ws = self.s.write_settings();
-        let mut work = Vec::new();
+    /// Rows "Update" has something to do for: whether tags are written, and the new path.
+    fn affected(&self, what: What) -> Vec<(usize, bool, Option<PathBuf>)> {
+        let mut list = Vec::new();
         for i in self.active() {
             let row = &self.rows[i];
             let rename = what == What::Names || (what == What::Both && (self.s.rename_on || row.name.is_some()));
             let target = if rename { new_path(row, &self.s).filter(|p| *p != row.data.path) } else { None };
             let write = what != What::Names && row.tags_changed();
             if write || target.is_some() {
-                let changes = if write { Some(row.changes()) } else { None };
-                work.push((i, row.data.path.clone(), changes, target));
+                list.push((i, write, target));
             }
         }
+        list
+    }
+
+    pub fn preview_lines(&self, what: What) -> Vec<PreviewLine> {
+        let mut lines = Vec::new();
+        for (i, write, target) in self.affected(what) {
+            let row = &self.rows[i];
+            let mut own = row.preview(target.as_deref(), self.s.remove_old_tags);
+            if !write {
+                // Only the new name.
+                own.drain(..own.len().saturating_sub(1));
+            }
+            lines.extend(own);
+        }
+        lines
+    }
+
+    /// Saves, or first shows what would change if there are several files.
+    pub fn update(&mut self, ctx: &egui::Context, what: What) {
+        if self.busy() {
+            return;
+        }
+        self.finish_edit();
+        self.number_rows();
+        if self.s.preview && self.affected(what).len() > 1 {
+            self.dialog = Some(Dialog::Preview { lines: self.preview_lines(what), what });
+        } else {
+            self.save(ctx, what);
+        }
+    }
+
+    /// Settings for a job whose changes can be taken back.
+    fn undoable(&mut self) -> WriteSettings {
+        self.renamed_now.clear();
+        let undo = Arc::new(Undo::new());
+        self.undo_now = Some(undo.clone());
+        WriteSettings { undo: Some(undo), ..self.s.write_settings() }
+    }
+
+    pub fn save(&mut self, ctx: &egui::Context, what: What) {
+        if self.busy() {
+            return;
+        }
+        let work: Vec<_> = self
+            .affected(what)
+            .into_iter()
+            .map(|(i, write, target)| (i, self.rows[i].data.path.clone(), write.then(|| self.rows[i].changes()), target))
+            .collect();
         if work.is_empty() {
             self.status = tr("Nichts zu tun: Es gibt keine Änderungen.", "Nothing to do: there are no changes.").into();
             return;
         }
-        self.renamed_now.clear();
+        let ws = self.undoable();
+        let (cover_file, cover_max) = (self.s.cover_file, self.s.cover_max);
         self.job = Some(start(ctx, tr("Dateien aktualisieren", "Updating files"), move |w| {
             let total = work.len();
+            let mut covers = cover::Folders::default();
             for (n, (i, path, changes, target)) in work.into_iter().enumerate() {
                 if !w.step(n, total) {
                     break;
@@ -763,55 +891,123 @@ impl App {
                 let mut now = path.clone();
                 let mut moved = None;
                 let result = (|| {
+                    let written = changes.is_some();
+                    let mut pictures = None;
                     if let Some(c) = changes {
-                        tags::write(&path, &c?, &ws)?;
+                        let c = c?;
+                        tags::write(&path, &c, &ws)?;
+                        pictures = c.pictures;
                     }
                     if let Some(t) = target {
                         files::rename(&path, &t)?;
                         now = t.clone();
                         moved = Some((path.clone(), t));
                     }
-                    tags::read(&now).map(Box::new)
+                    let data = tags::read(&now)?;
+                    if cover_file && written {
+                        match pictures {
+                            Some(p) => covers.add(&now, &p),
+                            None if data.pictures > 0 && !now.with_file_name(cover::FILE).exists() => covers.add(&now, &tags::read_pictures(&now)?),
+                            None => {}
+                        }
+                    }
+                    Ok(Box::new(data))
                 })();
                 w.send(Msg::Updated(i, result, moved));
+            }
+            if let Some(undo) = &ws.undo {
+                covers.write(albums_in, cover_max, undo).into_iter().for_each(|n| w.send(Msg::Note(n)));
             }
         }));
     }
 
     /// Runs one step on every chosen file and reads it again.
-    pub fn each_file(&mut self, ctx: &egui::Context, title: &'static str, step: impl Fn(&Path) -> Result<(), String> + Send + 'static) {
+    pub fn each_file(&mut self, ctx: &egui::Context, title: &'static str, step: impl Fn(&Path, &WriteSettings) -> Result<(), String> + Send + 'static) {
         if self.busy() {
             return;
         }
         let work: Vec<(usize, PathBuf)> = self.active().into_iter().map(|i| (i, self.rows[i].data.path.clone())).collect();
-        self.renamed_now.clear();
+        let ws = self.undoable();
         self.job = Some(start(ctx, title, move |w| {
             let total = work.len();
             for (n, (i, p)) in work.into_iter().enumerate() {
                 if !w.step(n, total) {
                     break;
                 }
-                w.send(Msg::Updated(i, step(&p).and_then(|_| tags::read(&p)).map(Box::new), None));
+                w.send(Msg::Updated(i, step(&p, &ws).and_then(|_| tags::read(&p)).map(Box::new), None));
             }
         }));
     }
 
     pub fn sync(&mut self, ctx: &egui::Context, direction: Sync, only_empty: bool, remove: bool) {
-        let ws = self.s.write_settings();
-        self.each_file(ctx, tr("ID3 abgleichen", "Synchronising ID3"), move |p| tags::sync_id3(p, direction, only_empty, remove, &ws));
+        self.each_file(ctx, tr("ID3 abgleichen", "Synchronising ID3"), move |p, ws| tags::sync_id3(p, direction, only_empty, remove, ws));
     }
 
-    pub fn write_settings(&self) -> WriteSettings {
-        self.s.write_settings()
+    fn keep_step(&mut self, step: UndoStep) {
+        self.undo.push(step);
+        let size = |s: &UndoStep| s.files.as_ref().map_or(0, |f| f.bytes());
+        while self.undo.len() > 1 && (self.undo.len() > UNDO_STEPS || self.undo.iter().map(size).sum::<u64>() > UNDO_BYTES) {
+            self.undo.remove(0);
+        }
     }
 
-    pub fn undo_rename(&mut self) {
-        let Some(list) = self.undo.pop() else { return };
+    /// Takes the latest action back: first the names, then the content of the files.
+    pub fn undo_last(&mut self, ctx: &egui::Context) {
+        if self.busy() || self.undo.is_empty() {
+            return;
+        }
+        self.finish_edit();
+        if self.unsaved() > 0 {
+            self.status = tr("Bitte zuerst die Änderungen speichern oder verwerfen.", "Please save or discard the changes first.").into();
+            return;
+        }
+        let Some(step) = self.undo.pop() else { return };
+        self.editor = None;
+        self.quick = None;
+        self.move_back(step.moves);
+        let Some(undo) = step.files else { return };
+        let rows: HashMap<PathBuf, (usize, PathBuf)> =
+            self.rows.iter().enumerate().filter_map(|(i, r)| Some((r.data.path.canonicalize().ok()?, (i, r.data.path.clone())))).collect();
+        self.job = Some(start(ctx, tr("Rückgängig machen", "Undoing"), move |w| {
+            let list = undo.entries();
+            let (total, mut bad) = (list.len(), 0);
+            for (n, e) in list.iter().rev().enumerate() {
+                // Not stopped halfway: what is kept of the old files is gone afterwards.
+                w.step(n, total);
+                let done = e.restore();
+                if done.is_err() {
+                    bad += 1;
+                }
+                match (rows.get(&e.path), done) {
+                    (Some((i, path)), done) => w.send(Msg::Updated(*i, done.and_then(|_| tags::read(path)).map(Box::new), None)),
+                    (None, Err(x)) => w.send(Msg::Note(format!("{}: {x}", e.path.display()))),
+                    (None, Ok(())) => {
+                        if let (false, Ok(data)) = (e.is_new(), tags::read(&e.path)) {
+                            w.send(Msg::Restored(Box::new(data)));
+                        }
+                    }
+                }
+            }
+            let mut text = format!("{} {}", total - bad, tr("Dateien sind wieder wie vorher", "files are as before"));
+            if bad > 0 {
+                text += &format!(", {bad} {}", tr("nicht (siehe Meldungen)", "are not (see messages)"));
+            }
+            w.send(Msg::Status(text));
+        }));
+    }
+
+    fn move_back(&mut self, list: Vec<(PathBuf, PathBuf)>) {
+        if list.is_empty() {
+            return;
+        }
         let mut n = 0;
         for (old, new) in list.into_iter().rev() {
             match files::rename(&new, &old) {
                 Ok(()) => {
                     n += 1;
+                    if let Some(m) = self.clips.remove(&new) {
+                        self.clips.insert(old.clone(), m);
+                    }
                     for r in self.rows.iter_mut().filter(|r| r.data.path == new) {
                         r.data.path = old.clone();
                         r.result = None;
@@ -872,6 +1068,7 @@ impl App {
             Column::Field(i) => row.values[*i].clone(),
             Column::Pictures => match (&row.pics, d.pictures) {
                 (Some(PicChange::Replace(p)), _) => format!("{}*", p.len()),
+                (Some(PicChange::Swap(_)), n) => format!("{}*", n.max(1)),
                 (Some(PicChange::Append(_)), n) => format!("{}*", n + 1),
                 (None, 0) => String::new(),
                 (None, n) => n.to_string(),
@@ -1005,17 +1202,10 @@ impl App {
     pub fn open_editor(&mut self, row: usize, tab: usize) {
         self.finish_edit();
         let Some(r) = self.rows.get(row) else { return };
-        let (pics, error) = match &r.pics {
-            Some(PicChange::Replace(p)) => (p.clone(), None),
-            other => match tags::read_pictures(&r.data.path) {
-                Ok(mut p) => {
-                    if let Some(PicChange::Append(new)) = other {
-                        p.push(new.clone());
-                    }
-                    (p, None)
-                }
-                Err(e) => (Vec::new(), Some(e)),
-            },
+        let pics = r.pics.as_ref().map_or_else(|| tags::read_pictures(&r.data.path), |c| c.pictures(&r.data.path));
+        let (pics, error) = match pics {
+            Ok(p) => (p, None),
+            Err(e) => (Vec::new(), Some(e)),
         };
         let people = fields::by_code("IP").map(|i| tags::text_to_people(&r.values[i])).unwrap_or_default();
         self.editor = Some(TagEditor { row, tab, values: r.values.clone(), user: r.user.clone(), pics, pics_changed: false, people, error });
@@ -1250,6 +1440,13 @@ impl App {
 
     pub fn online_apply(&mut self) {
         let Some(a) = self.online.loaded.clone() else { return };
+        let mut cover = None;
+        if let (true, Some(c)) = (self.online.using.cover, &self.online.cover) {
+            match cover::prepare(c.clone(), self.s.cover_max) {
+                Ok(p) => cover = Some(p),
+                Err(e) => self.note(format!("{}: {e}", tr("Bild nicht lesbar", "Picture not readable"))),
+            }
+        }
         let u = &self.online.using;
         let discs = a.songs.iter().map(|s| s.disc).max().unwrap_or(1);
         let credits = tags::people_to_text(&a.credits);
@@ -1274,8 +1471,8 @@ impl App {
             if let Some(ip) = fields::by_code("IP") {
                 set(u.credits, ip, credits.clone());
             }
-            if let (true, Some(c)) = (u.cover, &self.online.cover) {
-                r.pics = Some(PicChange::Replace(vec![Pic { kind: 3, mime: tags::sniff_mime(c).into(), description: String::new(), data: c.clone() }]));
+            if let Some(c) = &cover {
+                r.pics = Some(PicChange::Swap(c.clone()));
             }
             r.result = None;
         }
@@ -1774,8 +1971,10 @@ impl App {
     }
 
     fn job_done(&mut self, title: &'static str) {
-        if !self.renamed_now.is_empty() {
-            self.undo.push(std::mem::take(&mut self.renamed_now));
+        let moves = std::mem::take(&mut self.renamed_now);
+        let files = self.undo_now.take().filter(|u| !u.is_empty());
+        if !moves.is_empty() || files.is_some() {
+            self.keep_step(UndoStep { title, moves, files });
         }
         self.number_rows();
         if title == tr("Dateien lesen", "Reading files") {
@@ -1830,6 +2029,12 @@ impl App {
                 self.renamed_now.extend(moved);
                 self.quick = None;
             }
+            Msg::Restored(data) => {
+                if self.s.library_follow {
+                    let path = data.path.clone();
+                    self.lib.follow(&path, &data);
+                }
+            }
             Msg::Duplicates(files, groups) => {
                 self.dup.marked = dup::suggest(&files, &groups);
                 self.status = format!("{} {}", groups.len(), tr("Gruppen mit doppelten Dateien", "sets of duplicate files"));
@@ -1860,7 +2065,7 @@ impl App {
                     }
                 }
                 if !undo.is_empty() {
-                    self.undo.push(undo);
+                    self.keep_step(UndoStep { title: tr("Dateien einsortieren", "Sorting files"), moves: undo, files: None });
                 }
                 self.log_unread = true;
                 self.plans.clear();
@@ -2052,6 +2257,7 @@ mod tests {
         let (dir, files) = crate::tags::tests::samples("whole");
         let (ctx, mut a) = app_in(&dir);
         assert_eq!(a.rows.len(), files.len());
+        let first: Vec<Vec<u8>> = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
 
         // Template, picture and renaming.
         for (f, v) in [(fields::TITLE, "Stück %#%"), (fields::ARTIST, "Größe"), (fields::ALBUM, "Probe"), (fields::YEAR, "1999"), (fields::TRACK, "%#%")] {
@@ -2060,8 +2266,20 @@ mod tests {
         a.s.rename_on = true;
         a.apply_template();
         assert_eq!(a.unsaved(), files.len());
+        a.template_pic = Some(cover::prepare(cover::tests::png(300, 300), 100).unwrap());
+        a.template_pic_on = true;
+        a.apply_template();
+        a.s.cover_file = true;
+        // Several files: nothing happens before the preview is confirmed.
         a.update(&ctx, What::Both);
+        assert!(!a.busy());
+        let Some(Dialog::Preview { lines, .. }) = a.dialog.take() else { panic!("no preview") };
+        // Five fields, the picture and the name.
+        assert_eq!(lines.len(), files.len() * 7);
+        assert!(files.iter().zip(&first).all(|(f, b)| std::fs::read(f).unwrap() == *b));
+        a.save(&ctx, What::Both);
         wait(&mut a);
+        assert!(dir.join(cover::FILE).is_file());
         assert_eq!(a.log, Vec::<String>::new());
         assert_eq!(a.unsaved(), 0);
         for r in &a.rows {
@@ -2077,8 +2295,22 @@ mod tests {
                 }
             }
         }
-        a.undo_rename();
-        assert!(files.iter().all(|f| f.exists()));
+        // Everything back, byte for byte.
+        a.undo_last(&ctx);
+        wait(&mut a);
+        assert_eq!(a.log, Vec::<String>::new());
+        assert!(files.iter().zip(&first).all(|(f, b)| std::fs::read(f).unwrap() == *b));
+        assert!(!dir.join(cover::FILE).exists());
+        assert!(a.undo.is_empty());
+        assert!(a.rows.iter().all(|r| r.data.values[fields::TITLE].is_empty()));
+
+        // The same once more, without new names.
+        a.s.rename_on = false;
+        a.apply_template();
+        a.save(&ctx, What::Both);
+        wait(&mut a);
+        assert_eq!(a.unsaved(), 0);
+        assert_eq!(a.undo.len(), 1);
 
         // Duplicates: all have different names and titles, one copy is added.
         std::fs::copy(dir.join("a.mp3"), dir.join("b.mp3")).unwrap();
@@ -2106,8 +2338,10 @@ mod tests {
         a.libs.search = "größe flac".into();
         a.library_view();
         assert_eq!(a.libs.shown.len(), 1);
-        a.undo_rename();
+        a.undo_last(&ctx);
         assert!(files.iter().all(|f| f.exists()));
+        // The step before is still there.
+        assert_eq!(a.undo.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2202,6 +2436,7 @@ mod tests {
             a.right = tab;
             draw(&mut a);
         }
+        a.rows[0].values[fields::TITLE] = "neu".into();
         for tab in 0..6 {
             a.open_editor(0, tab);
             draw(&mut a);
@@ -2213,6 +2448,7 @@ mod tests {
         let convert = ConvertState { preset: 0, folder: None, queue: vec![dir.clone()], log: Vec::new(), edit: true };
         for d in [
             Dialog::Workflow, Dialog::Variables, Dialog::Columns, Dialog::Log, Dialog::About, Dialog::Convert(convert), Dialog::RemoveTags([true; 6]),
+            Dialog::Preview { lines: vec![PreviewLine { path: "a".into(), field: "b".into(), old: "c".into(), new: String::new() }], what: What::Both },
             Dialog::Import { head: vec!["Titel".into()], rows: vec![vec!["x".into()]], map: vec![Some(3)] },
             Dialog::Confirm { text: "?".into(), yes: Confirmed::Scan }, Dialog::Properties(0),
         ] {

@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod clip;
 mod convert;
+mod cover;
 mod dup;
 mod fields;
 mod files;
@@ -18,6 +19,7 @@ mod tags;
 mod tail;
 mod text;
 mod ui;
+mod undo;
 mod vars;
 
 use std::path::PathBuf;
@@ -61,13 +63,17 @@ impl Shot {
                 a.library_import(ctx, a.s.folder.clone());
                 self.page = "details".into();
             }
-            "applied" => {
+            page @ ("applied" | "preview") => {
+                if page == "preview" {
+                    self.page = "preview window".into();
+                }
                 for (f, v) in [(fields::TITLE, "%F3%"), (fields::ALBUM_ARTIST, "%A%")] {
                     a.s.template[f] = settings::TemplateLine { value: v.into(), on: true };
                 }
                 a.s.rename_on = true;
                 a.apply_template();
             }
+            "preview window" => a.dialog = Some(Dialog::Preview { lines: a.preview_lines(app::What::Both), what: app::What::Both }),
             "clips" => {
                 a.page = Page::Clips;
                 a.mark_clips(true);
@@ -81,6 +87,7 @@ impl Shot {
             "editor" => a.open_editor(0, 0),
             "pictures" => a.open_editor(0, 4),
             "options" => a.dialog = Some(Dialog::Options(0)),
+            "tags" => a.dialog = Some(Dialog::Options(3)),
             "columns" => a.dialog = Some(Dialog::Columns),
             "workflow" => {
                 let task = |step| Task { active: true, step, fields: Vec::new() };
@@ -222,6 +229,7 @@ fn main() -> ExitCode {
             ui::colors::style(&cc.egui_ctx);
             if shot.is_none() {
                 settings::take_over();
+                undo::clean_up();
             }
             let mut app = app::App::new(&cc.egui_ctx, shot.is_none(), folder);
             if dark {

@@ -32,8 +32,15 @@ const V22: &[(&[u8; 3], &[u8; 4])] = &[
     (b"WAF", b"WOAF"), (b"WAR", b"WOAR"), (b"WAS", b"WOAS"), (b"WPB", b"WPUB"), (b"TSP", b"TSOP"),
     (b"TSA", b"TSOA"), (b"TST", b"TSOT"), (b"TS2", b"TSO2"), (b"TSC", b"TSOC"), (b"TCP", b"TCMP"),
     (b"TDA", b"TDAT"), (b"TIM", b"TIME"), (b"TLE", b"TLEN"), (b"UFI", b"UFID"), (b"CNT", b"PCNT"),
-    (b"POP", b"POPM"), (b"GEO", b"GEOB"),
+    (b"POP", b"POPM"), (b"GEO", b"GEOB"), (b"BUF", b"RBUF"), (b"CRA", b"AENC"), (b"ETC", b"ETCO"),
+    (b"EQU", b"EQUA"), (b"MCI", b"MCDI"), (b"MLL", b"MLLT"), (b"REV", b"RVRB"), (b"RVA", b"RVAD"),
+    (b"SLT", b"SYLT"), (b"STC", b"SYTC"), (b"TDY", b"TDLY"), (b"TFT", b"TFLT"), (b"TRD", b"TRDA"),
+    (b"TSI", b"TSIZ"), (b"PCS", b"PCST"), (b"TCT", b"TCAT"), (b"TDS", b"TDES"), (b"TID", b"TGID"),
+    (b"TKW", b"TKWD"), (b"WFD", b"WFED"), (b"GP1", b"GRP1"), (b"MVN", b"MVNM"), (b"MVI", b"MVIN"),
 ];
+
+/// Owner of the private frames that hold what version 2.3 has no place for.
+const OLD_FRAME: &str = "ID3v2.2/";
 
 fn synchsafe(b: &[u8]) -> usize {
     b[..4].iter().fold(0, |n, &x| (n << 7) | (x & 0x7f) as usize)
@@ -109,19 +116,41 @@ pub fn parse(raw: &[u8], total: u64) -> Tag {
                 break;
             }
             let data = &body[start..pos];
+            let known = V22.iter().find(|(old, _)| **old == id);
             if &id == b"PIC" && data.len() > 5 {
                 let mime: &[u8] = if &data[1..4] == b"PNG" { b"image/png\0" } else { b"image/jpeg\0" };
                 let mut apic = vec![data[0]];
                 apic.extend_from_slice(mime);
                 apic.extend_from_slice(&data[4..]);
                 tag.frames.push(Frame { id: *b"APIC", flags: [0; 2], data: apic });
-            } else if let Some((_, new)) = V22.iter().find(|(old, _)| **old == id) {
+            } else if let Some((_, new)) = known {
                 tag.frames.push(Frame { id: **new, flags: [0; 2], data: data.to_vec() });
+            } else {
+                let mut kept = format!("{OLD_FRAME}{}\0", String::from_utf8_lossy(&id)).into_bytes();
+                kept.extend_from_slice(data);
+                tag.frames.push(Frame { id: *b"PRIV", flags: [0; 2], data: kept });
             }
         }
         return tag;
     }
-    while pos + 10 <= body.len() && valid_id(&body[pos..pos + 4]) {
+    tag.frames = parse_frames(&body, pos, version).0;
+    tag
+}
+
+/// The name of the frame at this place. iTunes wrote some names of version 2.2 into newer tags.
+fn frame_id(b: &[u8]) -> Option<[u8; 4]> {
+    if valid_id(&b[..4]) {
+        return b[..4].try_into().ok();
+    }
+    let old = valid_id(&b[..3]) && matches!(b[3], 0 | b' ');
+    V22.iter().find(|(o, _)| old && o[..] == b[..3]).map(|(_, new)| **new)
+}
+
+/// Frames of version 2.3 or 2.4 from `pos` on, and where they end.
+fn parse_frames(body: &[u8], mut pos: usize, version: u8) -> (Vec<Frame>, usize) {
+    let mut frames = Vec::new();
+    while pos + 10 <= body.len() {
+        let Some(id) = frame_id(&body[pos..]) else { break };
         let raw_size = &body[pos + 4..pos + 8];
         let mut size = if version == 4 { synchsafe(raw_size) } else { big_endian(raw_size) };
         // Some programs wrote plain sizes into 2.4 tags; take the reading that ends at a frame.
@@ -135,22 +164,33 @@ pub fn parse(raw: &[u8], total: u64) -> Tag {
                 size = plain;
             }
         }
-        let id: [u8; 4] = body[pos..pos + 4].try_into().unwrap_or_default();
         let mut flags = [body[pos + 8], body[pos + 9]];
         let start = pos + 10;
-        pos = start + size;
-        if pos > body.len() {
+        if start + size > body.len() {
             break;
         }
+        pos = start + size;
         let mut data = body[start..pos].to_vec();
         if version == 4 && flags[1] & 0x02 != 0 {
             data = undo_unsync(&data);
             flags[1] &= !0x02;
             // The length in front counts the bytes without this protection and stays valid.
         }
-        tag.frames.push(Frame { id, flags, data });
+        frames.push(Frame { id, flags, data });
     }
-    tag
+    (frames, pos)
+}
+
+fn frame_bytes(frames: &[Frame], major: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    for f in frames {
+        out.extend_from_slice(&f.id);
+        let n = f.data.len();
+        out.extend_from_slice(&if major == 4 { to_synchsafe(n) } else { (n as u32).to_be_bytes() });
+        out.extend_from_slice(&f.flags);
+        out.extend_from_slice(&f.data);
+    }
+    out
 }
 
 impl Frame {
@@ -169,6 +209,136 @@ impl Frame {
             self.data.get(usize::from(self.flags[1] & 0x20 != 0)..)
         }
     }
+
+    /// The same frame for a tag of the other version; `None` if its content cannot be carried over.
+    fn in_version(&self, from: u8, to: u8) -> Option<Frame> {
+        let content = recode(&self.id, self.content(from)?, from, to)?;
+        // The marks for "read only" and so on moved by one bit, the one for groups changed its place.
+        let grouped = self.flags[1] & if from == 4 { 0x40 } else { 0x20 } != 0;
+        let mut data: Vec<u8> = self.data.first().copied().filter(|_| grouped).into_iter().collect();
+        data.extend(content);
+        let first = if to == 3 { self.flags[0] << 1 & 0xe0 } else { self.flags[0] >> 1 & 0x70 };
+        Some(Frame { id: self.id, flags: [first, if grouped { if to == 4 { 0x40 } else { 0x20 } } else { 0 }], data })
+    }
+}
+
+/// Content of a frame with its texts in the encoding of the other version (2.3 UTF-16, 2.4 UTF-8).
+/// Frames without text, and those this program does not know, stay byte for byte.
+fn recode(id: &[u8; 4], c: &[u8], from: u8, to: u8) -> Option<Vec<u8>> {
+    if matches!(id, b"CHAP" | b"CTOC") {
+        return recode_chapter(id, c, from, to);
+    }
+    let has_text = id[0] == b'T' || matches!(id, b"WXXX" | b"COMM" | b"USLT" | b"APIC" | b"GEOB" | b"SYLT" | b"USER" | b"OWNE" | b"COMR");
+    let enc = c.first().copied().unwrap_or(0);
+    if !has_text || matches!(enc, 0 | 4..) || enc == encoding_byte(to) {
+        return Some(c.to_vec());
+    }
+    let mut out = vec![encoding_byte(to)];
+    let text = |b: &[u8]| encode_text(to, &decode_text(enc, b));
+    let end = terminator(to);
+    // Bytes in front of the first text: language, or type of the content.
+    let front = match id {
+        b"COMM" | b"USLT" | b"USER" => 3,
+        b"SYLT" => 5,
+        b"OWNE" | b"COMR" => return if to == 4 { Some(c.to_vec()) } else { None },
+        _ => 0,
+    };
+    out.extend_from_slice(c.get(1..1 + front)?);
+    let mut rest = &c[1 + front..];
+    let next = |rest: &mut &[u8]| {
+        let (a, b) = split_terminated(enc, rest);
+        *rest = b;
+        text(a)
+    };
+    match id {
+        b"TXXX" | b"COMM" | b"USLT" => {
+            out.extend(next(&mut rest));
+            out.extend(end);
+            out.extend(text(rest));
+        }
+        b"WXXX" => {
+            out.extend(next(&mut rest));
+            out.extend(end);
+            out.extend_from_slice(rest);
+        }
+        b"APIC" | b"GEOB" => {
+            let mime = rest.iter().position(|&b| b == 0)? + 1;
+            let head = mime + usize::from(id == b"APIC");
+            out.extend_from_slice(rest.get(..head)?);
+            rest = &rest[head..];
+            for _ in 0..if id == b"GEOB" { 2 } else { 1 } {
+                out.extend(next(&mut rest));
+                out.extend(end);
+            }
+            out.extend_from_slice(rest);
+        }
+        b"SYLT" => {
+            out.extend(next(&mut rest));
+            out.extend(end);
+            while !rest.is_empty() {
+                out.extend(next(&mut rest));
+                out.extend(end);
+                out.extend_from_slice(rest.get(..4)?);
+                rest = &rest[4..];
+            }
+        }
+        b"USER" => out.extend(text(rest)),
+        _ => {
+            let whole = decode_text(enc, rest);
+            let whole = whole.trim_end_matches('\0');
+            // Version 2.3 knows only one value per frame, and genre numbers in brackets.
+            let value = if to == 4 { whole.to_string() } else { whole.split('\0').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("; ") };
+            let number = id == b"TCON" && to == 3 && !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+            out.extend(encode_text(to, &if number { format!("({value})") } else { value }));
+        }
+    }
+    Some(out)
+}
+
+/// Chapters hold frames of their own.
+fn recode_chapter(id: &[u8; 4], c: &[u8], from: u8, to: u8) -> Option<Vec<u8>> {
+    let name = |p: usize| c.get(p..)?.iter().position(|&b| b == 0).map(|n| p + n + 1);
+    let mut head = name(0)?;
+    if id == b"CHAP" {
+        head += 16;
+    } else {
+        let count = *c.get(head + 1)?;
+        head += 2;
+        for _ in 0..count {
+            head = name(head)?;
+        }
+    }
+    let inner = c.get(head..)?;
+    let (frames, end) = parse_frames(inner, 0, from);
+    if inner[end..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let frames: Vec<Frame> = frames.iter().map(|f| f.in_version(from, to)).collect::<Option<_>>()?;
+    let mut out = c[..head].to_vec();
+    out.extend(frame_bytes(&frames, to));
+    Some(out)
+}
+
+fn digits(b: &[u8]) -> bool {
+    b.iter().all(u8::is_ascii_digit)
+}
+
+/// Splits "1987-05-31T20:15" into year, "3105" and "2015". `None` for everything else;
+/// day and time are empty if they are not given.
+fn split_date(value: &str) -> Option<(&str, String, String)> {
+    let b = value.as_bytes();
+    let day = b.len() >= 10 && b[4] == b'-' && b[7] == b'-' && digits(&b[5..7]) && digits(&b[8..10]);
+    let time = b.len() == 16 && matches!(b[10], b'T' | b' ') && b[13] == b':' && digits(&b[11..13]) && digits(&b[14..16]);
+    if b.len() < 4 || !digits(&b[..4]) || !(b.len() == 4 || day && (b.len() == 10 || time)) {
+        return None;
+    }
+    let part = |on: bool, a: usize, z: usize| if on { format!("{}{}", &value[a..a + 2], &value[z..z + 2]) } else { String::new() };
+    Some((&value[..4], part(day, 8, 5), part(time, 11, 14)))
+}
+
+/// The year a date starts with.
+pub fn year_of(value: &str) -> Option<&str> {
+    value.get(..4).filter(|y| digits(y.as_bytes()))
 }
 
 pub fn decode_text(encoding: u8, b: &[u8]) -> String {
@@ -237,6 +407,80 @@ pub struct Pic {
 impl Tag {
     pub fn new(major: u8) -> Self {
         Tag { major, frames: Vec::new(), total: 0 }
+    }
+
+    /// The whole tag in the other version, with everything in it. `None` if that is not possible
+    /// without loss, as with packed or encrypted frames.
+    pub fn in_version(&self, major: u8) -> Option<Tag> {
+        if self.major == major {
+            return Some(self.clone());
+        }
+        // Dates and people are kept in different frames.
+        let (moved, rest): (Vec<Frame>, Vec<Frame>) = self.frames.iter().cloned().partition(|f| {
+            matches!(&f.id, b"TDRC" | b"TDOR" | b"TIPL" | b"TMCL" | b"IPLS" | b"TYER" | b"TDAT" | b"TIME" | b"TORY")
+        });
+        if moved.iter().any(|f| f.content(self.major).is_none()) {
+            return None;
+        }
+        let frames = rest.iter().map(|f| f.in_version(self.major, major)).collect::<Option<_>>()?;
+        let mut out = Tag { major, frames, total: self.total };
+        let two = |id: &str| self.text(id).filter(|t| t.len() == 4 && digits(t.as_bytes())).map(|t| (t[..2].to_string(), t[2..].to_string()));
+        let recorded = self.text("TDRC").or_else(|| {
+            let mut date = self.text("TYER")?;
+            if let (4, Some((day, month))) = (date.len(), two("TDAT")) {
+                date += &format!("-{month}-{day}");
+                if let Some((hour, minute)) = two("TIME") {
+                    date += &format!("T{hour}:{minute}");
+                }
+            }
+            Some(date)
+        });
+        if let Some(d) = recorded {
+            out.set_date(&d);
+        }
+        if let Some(d) = self.text("TDOR").or_else(|| self.text("TORY")) {
+            out.set_original_date(&d);
+        }
+        out.set_people(&self.people());
+        Some(out)
+    }
+
+    /// Date of the recording. Version 2.3 keeps year, day and time in three frames; what does not
+    /// fit there is stored the new way in addition.
+    pub fn set_date(&mut self, value: &str) {
+        for id in ["TDRC", "TYER", "TDAT", "TIME"] {
+            self.remove(id);
+        }
+        if self.major == 4 {
+            return self.set_text("TDRC", value);
+        }
+        match split_date(value) {
+            Some((year, day, time)) => {
+                self.set_text("TYER", year);
+                self.set_text("TDAT", &day);
+                self.set_text("TIME", &time);
+            }
+            None => {
+                self.set_text("TYER", year_of(value).unwrap_or(value));
+                if year_of(value).is_some() {
+                    self.set_text("TDRC", value);
+                }
+            }
+        }
+    }
+
+    /// Year of the first release, in version 2.4 also a full date.
+    pub fn set_original_date(&mut self, value: &str) {
+        self.remove("TDOR");
+        self.remove("TORY");
+        if self.major == 4 {
+            return self.set_text("TDOR", value);
+        }
+        let year = year_of(value).unwrap_or(value);
+        self.set_text("TORY", year);
+        if year != value {
+            self.set_text("TDOR", value);
+        }
     }
 
     fn contents<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a [u8]> + 'a {
@@ -400,6 +644,10 @@ impl Tag {
 
     pub fn set_pictures(&mut self, pictures: &[Pic]) {
         self.remove("APIC");
+        self.add_pictures(pictures);
+    }
+
+    pub fn add_pictures(&mut self, pictures: &[Pic]) {
         for p in pictures {
             let mut d = vec![encoding_byte(self.major)];
             d.extend(latin1(&p.mime));
@@ -418,14 +666,7 @@ impl Tag {
         if self.frames.is_empty() {
             return Vec::new();
         }
-        let mut body = Vec::new();
-        for f in &self.frames {
-            body.extend_from_slice(&f.id);
-            let n = f.data.len();
-            body.extend_from_slice(&if self.major == 4 { to_synchsafe(n) } else { (n as u32).to_be_bytes() });
-            body.extend_from_slice(&f.flags);
-            body.extend_from_slice(&f.data);
-        }
+        let body = frame_bytes(&self.frames, self.major);
         let need = 10 + body.len();
         let space = if need as u64 <= old_space { old_space as usize } else { need + padding };
         let mut out = b"ID3".to_vec();
@@ -486,6 +727,67 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_lost_between_versions() {
+        let mut t = Tag::new(4);
+        t.set_text("TPE1", "Björk\0東京");
+        t.set_text("TCON", "17");
+        t.set_date("1987-05-31T20:15");
+        t.set_original_date("1986-11");
+        t.set_user("TXXX", "REPLAYGAIN_TRACK_GAIN", "-7.10 dB");
+        t.set_user("WXXX", "Seite", "https://example.org");
+        t.set_language_text("COMM", "deu", "Ä", "Grüße");
+        t.set_people(&[("Mischung".into(), "B".into())]);
+        t.set_pictures(&[Pic { kind: 3, mime: "image/png".into(), description: "Vorne ä".into(), data: vec![1, 0, 0, 2] }]);
+        t.push("PRIV", vec![9, 0, 7]);
+        t.push("ZZZZ", vec![3, 255, 0]);
+        t.push("GEOB", [&b"\x03text/plain\0"[..], "ä.txt\0Datei\0".as_bytes(), &[5, 0, 6]].concat());
+        t.push("SYLT", [&b"\x03deu\x02\x01"[..], "Wörter\0La\0".as_bytes(), &[0, 0, 1, 0], b"Lu\0", &[0, 0, 2, 0]].concat());
+        let inner = frame_bytes(&[Frame { id: *b"TIT2", flags: [0; 2], data: "\u{3}Kapitel ü".repeat(9).into_bytes() }], 4);
+        t.push("CHAP", [&b"eins\0"[..], &[0; 16], &inner].concat());
+        t.frames.push(Frame { id: *b"TKEY", flags: [0x10, 0x41], data: [&[7u8, 0, 0, 0, 3, 3][..], b"Am"].concat() });
+
+        let old = t.in_version(3).unwrap();
+        let bytes = old.to_bytes(0, 64);
+        let old = parse(&bytes, bytes.len() as u64);
+        assert_eq!(old.major, 3);
+        assert_eq!(["TYER", "TDAT", "TIME", "TORY", "TDOR", "TCON", "TKEY"].map(|id| old.text(id).unwrap()), ["1987", "3105", "2015", "1986", "1986-11", "(17)", "Am"]);
+        assert_eq!(old.text("TDRC"), None);
+        assert_eq!(old.frames.iter().find(|f| &f.id == b"TKEY").map(|f| (f.flags, f.data[0])), Some(([0x20, 0x20], 7)));
+        for f in &old.frames {
+            // No text may be left in an encoding version 2.3 does not know.
+            assert!(!f.id.starts_with(b"T") || f.content(3).unwrap()[0] <= 1);
+        }
+        let back = old.in_version(4).unwrap();
+        for r in [&old, &back] {
+            assert_eq!(r.text("TPE1").unwrap(), "Björk; 東京");
+            assert_eq!(r.user("TXXX"), [("REPLAYGAIN_TRACK_GAIN".to_string(), "-7.10 dB".to_string())]);
+            assert_eq!(r.user("WXXX"), t.user("WXXX"));
+            assert_eq!(r.language_texts("COMM"), [("Ä".to_string(), "Grüße".to_string())]);
+            assert_eq!((r.people(), r.pictures()), (t.people(), t.pictures()));
+        }
+        assert_eq!((back.text("TDRC"), back.text("TDOR")), (t.text("TDRC"), t.text("TDOR")));
+        for id in [b"PRIV", b"ZZZZ", b"GEOB", b"SYLT", b"CHAP"] {
+            let find = |t: &Tag| t.frames.iter().find(|f| &f.id == id).unwrap().data.clone();
+            assert_eq!(find(&back), find(&t), "{}", String::from_utf8_lossy(id));
+        }
+        // A packed frame cannot be read here, so such a tag keeps its version.
+        t.frames.push(Frame { id: *b"TIT3", flags: [0, 0x09], data: vec![0, 0, 0, 9, 1, 2, 3] });
+        assert!(t.in_version(3).is_none());
+    }
+
+    #[test]
+    fn old_tags_keep_frames_without_a_new_name() {
+        let mut body = b"TT2\0\0\x04\0Abc".to_vec();
+        body.extend(b"XYZ\0\0\x02\x08\x09");
+        let mut raw = b"ID3\x02\0\0".to_vec();
+        raw.extend(to_synchsafe(body.len()));
+        raw.extend(&body);
+        let t = parse(&raw, raw.len() as u64);
+        assert_eq!(t.text("TIT2").unwrap(), "Abc");
+        assert!(t.frames.iter().any(|f| &f.id == b"PRIV" && f.data == b"ID3v2.2/XYZ\0\x08\x09"));
+    }
+
+    #[test]
     fn broken_tags_do_not_panic() {
         let mut t = Tag::new(4);
         t.set_text("TIT2", "abc");
@@ -495,6 +797,7 @@ mod tests {
             let r = parse(&bytes[..cut], cut as u64);
             r.text("TIT2");
             r.pictures();
+            r.in_version(3);
         }
         for i in 3..bytes.len() {
             let mut b = bytes.clone();
@@ -505,6 +808,7 @@ mod tests {
             r.language_texts("COMM");
             r.pictures();
             r.people();
+            r.in_version(7 - r.major);
         }
     }
 }

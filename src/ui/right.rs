@@ -5,6 +5,7 @@ use eframe::egui::{self, RichText, Ui};
 use super::colors;
 use super::{caption, variable_menu};
 use crate::app::{App, RightTab};
+use crate::cover;
 use crate::fields::{self, FIELDS};
 use crate::i18n::tr;
 use crate::settings::{TemplateLine, TemplatePreset};
@@ -12,22 +13,17 @@ use crate::tags::{self, Pic};
 use crate::text;
 
 /// Asks for a picture file and loads it.
-pub fn choose_picture(folder: &std::path::Path) -> Option<Result<Pic, String>> {
+pub fn choose_picture(folder: &std::path::Path, max: u32) -> Option<Result<Pic, String>> {
     let p = rfd::FileDialog::new().set_directory(folder).add_filter(tr("Bilder", "Pictures"), &["jpg", "jpeg", "png", "gif", "bmp", "webp"]).pick_file()?;
-    Some(std::fs::read(&p).map_err(|e| e.to_string()).and_then(picture_from))
+    Some(std::fs::read(&p).map_err(|e| e.to_string()).and_then(|d| cover::prepare(d, max)))
 }
 
-fn picture_from(data: Vec<u8>) -> Result<Pic, String> {
-    image::load_from_memory(&data).map_err(|e| e.to_string())?;
-    Ok(Pic { kind: 3, mime: tags::sniff_mime(&data).into(), description: String::new(), data })
-}
-
-pub fn clipboard_picture() -> Result<Pic, String> {
+pub fn clipboard_picture(max: u32) -> Result<Pic, String> {
     let c = arboard::Clipboard::new().and_then(|mut c| c.get_image()).map_err(|e| e.to_string())?;
     let picture = image::RgbaImage::from_raw(c.width as u32, c.height as u32, c.bytes.into_owned()).ok_or("empty picture")?;
     let mut out = std::io::Cursor::new(Vec::new());
     picture.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
-    picture_from(out.into_inner())
+    cover::prepare(out.into_inner(), max)
 }
 
 pub fn picture_type(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, kind: &mut u8) -> bool {
@@ -131,7 +127,10 @@ impl App {
         ui.add_space(3.0);
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.template_pic_on, tr("Bild", "Picture"));
-            ui.checkbox(&mut self.template_pic_append, tr("Anhängen", "Append")).on_hover_text(tr("Vorhandene Bilder behalten", "Keep existing pictures"));
+            ui.checkbox(&mut self.template_pic_append, tr("Anhängen", "Append")).on_hover_text(tr(
+                "Auch ein vorhandenes Bild derselben Art behalten. Bilder anderer Art bleiben immer.",
+                "Also keep an existing picture of the same kind. Pictures of other kinds always stay.",
+            ));
         });
         let mut new = None;
         ui.horizontal(|ui| {
@@ -149,10 +148,10 @@ impl App {
             }
             ui.vertical(|ui| {
                 if ui.button(tr("Laden …", "Load …")).clicked() {
-                    new = choose_picture(&self.s.folder);
+                    new = choose_picture(&self.s.folder, self.s.cover_max);
                 }
                 if ui.button(tr("Einfügen", "Paste")).on_hover_text(tr("Bild aus der Zwischenablage", "Picture from the clipboard")).clicked() {
-                    new = Some(clipboard_picture());
+                    new = Some(clipboard_picture(self.s.cover_max));
                 }
                 if ui.button(tr("Entfernen", "Remove")).clicked() {
                     self.template_pic = None;

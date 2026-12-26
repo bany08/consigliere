@@ -1,7 +1,9 @@
 //! The tags at the end of a file: APE, Lyrics3 and ID3v1.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(test)]
+use std::io::Write;
+use std::io::{Read, Seek, SeekFrom};
 
 use crate::id3v2::{decode_text, latin1};
 
@@ -197,7 +199,8 @@ impl Tail {
     }
 
     /// Replaces the tags at the end; the audio in front is not touched.
-    pub fn write(&self, file: &mut File) -> std::io::Result<()> {
+    #[cfg(test)]
+    fn write(&self, file: &mut File) -> std::io::Result<()> {
         let bytes = self.to_bytes();
         file.seek(SeekFrom::Start(self.start))?;
         file.write_all(&bytes)?;

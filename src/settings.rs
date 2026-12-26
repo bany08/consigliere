@@ -8,7 +8,7 @@ use crate::convert::{self, SourceAfter};
 use crate::fields;
 use crate::filter;
 use crate::i18n::tr;
-use crate::tags::{Id3Mode, WriteSettings};
+use crate::tags::{Id3Version, WriteSettings};
 use crate::text::{Case, CaseRules, IllegalRules, PadRules, SplitRules, Step, Task};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -175,7 +175,15 @@ pub struct Settings {
     pub split: SplitRules,
     pub case: CaseRules,
     pub workflow: Vec<Task>,
-    pub id3: Id3Mode,
+    pub id3_version: Id3Version,
+    /// Removes ID3v1 and APEv2 from MP3 files when saving.
+    pub remove_old_tags: bool,
+    /// Largest width and height of a front cover.
+    pub cover_max: u32,
+    /// Also writes `cover.jpg` next to the songs.
+    pub cover_file: bool,
+    /// Shows all changes before they are saved in several files.
+    pub preview: bool,
     pub padding: usize,
     pub keep_date: bool,
     pub playlist_label: String,
@@ -236,7 +244,11 @@ impl Default for Settings {
                 Task { active: false, step: Step::Parenthesis { pair: "()".into() }, fields: Vec::new() },
                 Task { active: false, step: Step::Range { from: 1, len: 1 }, fields: Vec::new() },
             ],
-            id3: Id3Mode::Both,
+            id3_version: Id3Version::default(),
+            remove_old_tags: false,
+            cover_max: 1000,
+            cover_file: false,
+            preview: true,
             padding: 256,
             keep_date: false,
             playlist_label: "(%Y%) %A% - %T%".into(),
@@ -294,7 +306,7 @@ impl Settings {
     }
 
     pub fn write_settings(&self) -> WriteSettings {
-        WriteSettings { id3: self.id3, padding: self.padding, keep_date: self.keep_date }
+        WriteSettings { version: self.id3_version, remove_old: self.remove_old_tags, padding: self.padding, keep_date: self.keep_date, undo: None }
     }
 }
 

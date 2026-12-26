@@ -182,10 +182,10 @@ impl App {
         let mut new: Option<Result<Pic, String>> = None;
         ui.horizontal(|ui| {
             if ui.button(tr("Aus Datei …", "From file …")).clicked() {
-                new = choose_picture(&folder);
+                new = choose_picture(&folder, self.s.cover_max);
             }
             if ui.button(tr("Aus Zwischenablage", "From clipboard")).clicked() {
-                new = Some(clipboard_picture());
+                new = Some(clipboard_picture(self.s.cover_max));
             }
         });
         let mut remove = None;

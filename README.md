@@ -26,6 +26,23 @@ Musepack und WAV sowie Listen als CSV und HTML.
 MP3, AAC, MP4/M4A, FLAC, Ogg Vorbis, Opus, Speex, Monkey's Audio (APE), Musepack (MPC), OptimFROG (OFR),
 WavPack und TTA.
 
+## So werden Tags gespeichert
+
+| Format | Tags |
+|---|---|
+| MP3, AAC | ID3v2.3 (UTF-16), auf Wunsch ID3v2.4 (UTF-8). ID3v1, ID3v2.2 und APEv2 werden gelesen, aber nicht neu angelegt. |
+| FLAC, Ogg Vorbis, Opus, Speex | Vorbis Comments |
+| MP4, M4A | MP4-Atome |
+| APE, MPC, OFR, WavPack, TTA | APEv2 |
+
+- **Alte Tags in MP3 und AAC:** Vorhandene ID3v1- und APEv2-Tags bleiben auf demselben Stand wie ID3v2. Auf Wunsch
+  werden sie beim Speichern entfernt; Angaben, die nur dort stehen, und ReplayGain-Werte kommen vorher in ID3v2.
+- **Titelbilder** werden als JPEG (baseline) mit höchstens 1000 × 1000 Bildpunkten eingebettet. Andere Bilder in der
+  Datei bleiben erhalten. Auf Wunsch kommt zusätzlich `cover.jpg` in den Ordner, sofern er nur ein Album enthält.
+- **Unbekannte Einträge** anderer Programme bleiben erhalten.
+
+Einstellen lässt sich das unter **Datei → Einstellungen → Tags**.
+
 ## Installieren
 
 Fertige Pakete für Linux, Windows und macOS stehen unter
@@ -90,8 +107,12 @@ Weitere Ausschnitte werden hinten angehängt.
 
 ## Sicherheit und Datenschutz
 
-- In der Liste geänderte Angaben kommen erst mit **Aktualisieren** in die Musikdateien. Einige Werkzeuge wirken
-  dagegen sofort, zum Beispiel **Tags entfernen**; das lässt sich nicht rückgängig machen.
+- In der Liste geänderte Angaben kommen erst mit **Aktualisieren** in die Musikdateien. Sind mehrere Dateien betroffen,
+  zeigt vorher eine Vorschau jede Änderung. Einige Werkzeuge wirken dagegen sofort, zum Beispiel **Tags entfernen**.
+- **Rückgängig** (Strg+Z) stellt die Dateien nach einer Änderung der Tags oder Namen wieder her, auch nach
+  **Tags entfernen**. Das geht für die letzten Schritte und nur, bis das Programm beendet wird.
+- Gespeichert wird zuerst in eine zweite Datei. Sie ersetzt die alte nur, wenn der Ton unverändert ist und alle Angaben
+  richtig angekommen sind.
 - Gelöschte und ersetzte Dateien landen im Papierkorb.
 - Ins Internet geht das Programm nur für die Suche. Gesendet werden die Suchwörter, zum Beispiel Künstler und
   Titel, an [MusicBrainz](https://musicbrainz.org); Titelbilder kommen vom
