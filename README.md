@@ -1,0 +1,105 @@
+# Consigliere
+
+Ein Verwaltungsprogramm für die eigene Musiksammlung: Angaben in den Dateien pflegen, Dateien
+umbenennen, Ordner aufräumen, Doppelte finden und kurze Ausschnitte für ein Musik-Ratespiel erstellen.
+Die Oberfläche gibt es auf Deutsch und Englisch, hell und dunkel.
+
+![Ausschnitte erstellen](docs/ausschnitte.png)
+
+## Was es kann
+
+| Bereich | Wofür |
+|---|---|
+| ✏ **Bearbeiten** | Titel, Künstler, Album, Jahr, Genre, Bilder, Liedtexte und viele weitere Felder ändern, einzeln oder für viele Dateien auf einmal. Vorlagen füllen Felder aus dem Dateinamen und umgekehrt. |
+| 🗁 **Ordner umbauen** | Dateien nach einem eigenen Muster in Ordner kopieren, verschieben oder verknüpfen, mit Vorschau. |
+| 🗐 **Doppelte finden** | Vergleicht Dateinamen, Künstler und Titel (auch ähnlich klingende) und die Tondaten. |
+| 📚 **Bibliothek** | Die ganze Sammlung durchsuchen, Suchen merken, Playlists anlegen. |
+| ✂ **Ausschnitte** | Kurze Stücke aus Liedern schneiden, mit allen Angaben und einer Liste dazu. |
+
+Dazu kommen die Suche nach Albumdaten und Titelbildern im Internet, das Umwandeln nach MP3, Ogg Vorbis,
+Musepack und WAV sowie Listen als CSV und HTML.
+
+![Bearbeiten im dunklen Fenster](docs/bearbeiten-dunkel.png)
+
+## Formate
+
+MP3, AAC, MP4/M4A, FLAC, Ogg Vorbis, Opus, Speex, Monkey's Audio (APE), Musepack (MPC), OptimFROG (OFR),
+WavPack und TTA.
+
+## Installieren
+
+Fertige Pakete gibt es noch nicht, das Programm wird aus dem Quelltext gebaut. Nötig ist
+[Rust](https://rustup.rs) ab Version 1.95.
+
+```sh
+git clone https://github.com/bany08/consigliere.git
+cd consigliere
+cargo build --release
+./target/release/consigliere
+```
+
+Ein Ordner lässt sich gleich mitgeben: `./target/release/consigliere ~/Musik`
+
+Einige Funktionen nutzen Hilfsprogramme. Fehlt eines, sagt das Programm Bescheid; alles andere geht trotzdem.
+
+| Hilfsprogramm | Wofür |
+|---|---|
+| `ffmpeg` | Ausschnitte erstellen, Umwandeln |
+| `ffplay` (gehört zu FFmpeg) | Ausschnitte anhören |
+| `lame` | MP3 erzeugen |
+| `oggenc` | Ogg Vorbis erzeugen |
+| `mpcenc` | Musepack erzeugen |
+
+## Ausschnitte für ein Musik-Ratespiel
+
+1. Links den Ordner mit der Musik anklicken und oben **✂ Ausschnitte** wählen.
+2. Die gewünschten Lieder ankreuzen, oder **Alle ankreuzen**.
+3. **🌐 Jahre und Genres suchen** ergänzt das Jahr der ersten Veröffentlichung und fehlende Genres.
+   Titel und Künstler müssen dafür ausgefüllt sein. Gefundenes erscheint blau und lässt sich ändern.
+4. Mit ▶ in den Ausschnitt hineinhören und bei Bedarf den Beginn verschieben.
+5. Rechts Zielordner, Länge und Format wählen, dann **Ausschnitte erstellen**.
+
+Vorgegeben sind 60 Sekunden ab 0:30, sanft ein- und ausgeblendet. Die Dateinamen können aus Künstler und
+Titel bestehen oder nur aus einer Nummer, die nichts verrät. Die Lieder selbst werden dabei nicht verändert.
+
+Auf Wunsch entsteht dazu die Tabelle `Kartenliste.csv` (UTF-8, durch Strichpunkte getrennt) mit diesen Spalten:
+
+```text
+Nr;Dateiname;Titel;Künstler;Jahr;Film/Serie;Genre
+```
+
+Weitere Ausschnitte werden hinten angehängt.
+
+### Gut zu wissen
+
+- **Jahre bitte prüfen.** Sie stammen aus MusicBrainz, einer von Freiwilligen gepflegten Datenbank. Übernommen
+  wird nur ein früheres Jahr als das vorhandene, gespeichert im üblichen Feld „Originaljahr“. War noch gar kein
+  Jahr eingetragen, kommt es ins Feld „Jahr“.
+- **Genres** richten sich nach dem Künstler, nicht nach dem einzelnen Lied.
+- **Film/Serie** ist ein eigenes Feld dieses Programms (`FILM`). Andere Programme zeigen es
+  möglicherweise nicht an.
+- Der Dienst ist manchmal überlastet. Dann dauert die Suche länger oder endet vorzeitig; ein späterer Versuch hilft.
+
+## Sicherheit und Datenschutz
+
+- In der Liste geänderte Angaben kommen erst mit **Aktualisieren** in die Musikdateien. Einige Werkzeuge wirken
+  dagegen sofort, zum Beispiel **Tags entfernen**; das lässt sich nicht rückgängig machen.
+- Gelöschte und ersetzte Dateien landen im Papierkorb.
+- Ins Internet geht das Programm nur für die Suche. Gesendet werden die Suchwörter, zum Beispiel Künstler und
+  Titel, an [MusicBrainz](https://musicbrainz.org); Titelbilder kommen vom
+  [Cover Art Archive](https://coverartarchive.org). Musikdateien werden nie übertragen.
+
+## Stand
+
+- Entwickelt und erprobt unter Linux. Der Code ist auch für Windows und macOS gedacht, dort aber noch nie
+  gebaut worden.
+- Für APE, MPC und OFR fehlt noch die Probe mit echten Dateien, ebenso für das Umwandeln nach Musepack. Hier
+  am besten zuerst mit Kopien arbeiten.
+- Eine Lizenz ist noch nicht festgelegt.
+
+Die Prüfungen laufen mit `cargo test`; einige davon brauchen FFmpeg.
+
+## Technik
+
+Geschrieben in Rust, mit [egui](https://github.com/emilk/egui) für die Oberfläche und
+[lofty](https://github.com/Serial-ATA/lofty-rs) für einen Teil der Musikformate.
