@@ -14,6 +14,7 @@ mod id3v2;
 mod library;
 mod lists;
 mod online;
+mod quiz;
 mod settings;
 mod tags;
 mod tail;
@@ -74,7 +75,8 @@ impl Shot {
                 a.apply_template();
             }
             "preview window" => a.dialog = Some(Dialog::Preview { lines: a.preview_lines(app::What::Both), what: app::What::Both }),
-            "clips" => {
+            page @ ("clips" | "quiz") => {
+                a.s.clips.online = page == "quiz";
                 a.page = Page::Clips;
                 a.mark_clips(true);
                 a.films_from_albums();

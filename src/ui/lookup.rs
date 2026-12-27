@@ -9,6 +9,7 @@ use crate::app::{App, Lookup, Row};
 use crate::i18n::tr;
 use crate::online::{self, Appearance, Article};
 use crate::fields;
+use crate::quiz::{self, Fact};
 
 enum Take {
     Year(String),
@@ -56,7 +57,15 @@ impl App {
             caption(&mut ui[0], tr("Erschienen auf (MusicBrainz), das Älteste zuerst", "Released on (MusicBrainz), oldest first"));
             records(&mut ui[0], l, height, free, &mut take);
             caption(&mut ui[1], tr("Über das Lied (Wikipedia)", "About the song (Wikipedia)"));
-            article(&mut ui[1], l, height, &mut page);
+            let below = if l.facts.is_empty() { 34.0 } else { (height * 0.5).min(40.0 + 100.0 * l.facts.len() as f32) };
+            article(&mut ui[1], l, height - below, &mut page);
+            ui[1].add_space(4.0);
+            ui[1].add_enabled_ui(free, |ui| {
+                if facts(ui, l, below) {
+                    quiz::set_facts(&mut self.rows[i].user, &l.facts);
+                    self.rows[i].result = None;
+                }
+            });
         });
         if let Some(p) = page {
             self.browse(&p);
@@ -198,6 +207,52 @@ fn records(ui: &mut Ui, l: &Lookup, mut height: f32, free: bool, take: &mut Opti
                 });
             });
         });
+}
+
+/// Own facts for the online quiz. Returns whether they changed.
+fn facts(ui: &mut Ui, l: &mut Lookup, height: f32) -> bool {
+    let link = match &l.article {
+        Some(Ok(Some(a))) => a.url.clone(),
+        _ => String::new(),
+    };
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        caption(ui, tr("Eigene Infos fürs Online-Quiz", "Own facts for the online quiz"));
+        let hint = tr("Bitte in eigenen Worten. Der Link zum Artikel wird als Quelle vorgeschlagen.", "In your own words, please. The link to the article is suggested as the source.");
+        if ui.small_button(tr("➕ Info", "➕ Fact")).on_hover_text(hint).clicked() {
+            l.facts.push(Fact { text: String::new(), source: link });
+        }
+    });
+    if l.facts.is_empty() {
+        return false;
+    }
+    let mut remove = None;
+    egui::ScrollArea::vertical().id_salt("facts").auto_shrink(false).max_height(height - 30.0).show(ui, |ui| {
+        for (n, f) in l.facts.iter_mut().enumerate() {
+            ui.push_id(n, |ui| {
+                let hint = tr("Info in eigenen Worten", "Fact in your own words");
+                changed |= ui.add(egui::TextEdit::multiline(&mut f.text).desired_rows(2).desired_width(f32::INFINITY).hint_text(hint)).changed();
+                ui.horizontal(|ui| {
+                    ui.label(tr("Quelle", "Source"));
+                    let w = (ui.available_width() - 100.0).max(60.0);
+                    changed |= ui.add(egui::TextEdit::singleline(&mut f.source).desired_width(w).hint_text("https://")).changed();
+                    ui.label(RichText::new(format!("{}/{}", f.text.chars().count(), quiz::LONGEST_FACT)).size(11.5).weak());
+                    if ui.small_button("✖").on_hover_text(tr("Diese Info entfernen", "Remove this fact")).clicked() {
+                        remove = Some(n);
+                    }
+                });
+                if let Some(p) = f.problem() {
+                    failed(ui, p);
+                }
+                ui.add_space(4.0);
+            });
+        }
+    });
+    if let Some(n) = remove {
+        l.facts.remove(n);
+        changed = true;
+    }
+    changed
 }
 
 fn article(ui: &mut Ui, l: &Lookup, height: f32, page: &mut Option<String>) {

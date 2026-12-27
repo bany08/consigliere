@@ -19,7 +19,7 @@ use crate::settings::{self, Column, Settings};
 use crate::tags::{self, Changes, FileData, Pic, Sync, WriteSettings};
 use crate::vars::{self, ForName, Source};
 use crate::undo::Undo;
-use crate::{clip, convert, cover, dup, text};
+use crate::{clip, convert, cover, dup, quiz, text};
 
 #[derive(Clone)]
 pub enum PicChange {
@@ -79,6 +79,20 @@ impl Row {
 
     pub fn tags_changed(&self) -> bool {
         self.pics.is_some() || !self.picked.is_empty() || self.values != self.data.values || self.user != self.data.user
+    }
+
+    /// The file was written in the meantime. What was changed on screen and not saved yet stays.
+    fn take_file(&mut self, data: FileData) {
+        for (i, v) in self.values.iter_mut().enumerate().filter(|(i, v)| **v == self.data.values[*i]) {
+            v.clone_from(&data.values[i]);
+        }
+        if self.user == self.data.user {
+            self.user.clone_from(&data.user);
+        } else {
+            let new: Vec<_> = data.user.iter().filter(|(k, _)| !self.data.user.iter().any(|(o, _)| o == k)).cloned().collect();
+            self.user.extend(new);
+        }
+        self.data = data;
     }
 
     fn changes(&self) -> Result<Changes, String> {
@@ -245,6 +259,8 @@ pub enum Msg {
     Restructured(Vec<(PathBuf, PathBuf, Result<(), String>)>),
     Converted(PathBuf, Result<PathBuf, String>),
     Clipped(PathBuf, Result<PathBuf, String>),
+    /// A song got its mark for the online quiz; other changes on screen stay.
+    Marked(Box<FileData>),
     Imported(Vec<FileData>),
     Missing(HashSet<PathBuf>),
     Releases(Result<Vec<Release>, String>),
@@ -264,6 +280,8 @@ pub struct Lookup {
     /// `None` while the answer is on its way.
     pub records: Option<Result<online::Records, String>>,
     pub article: Option<Result<Option<online::Article>, String>>,
+    /// Own facts for the quiz while they are typed; an empty one is not in the row yet.
+    pub facts: Vec<quiz::Fact>,
 }
 
 #[derive(Clone)]
@@ -1614,7 +1632,7 @@ impl App {
         let (artist, title) = (r.values[fields::ARTIST].clone(), r.values[fields::TITLE].clone());
         let (path, known) = (r.data.path.clone(), r.year().parse::<u32>().ok());
         let words = online::words(&artist, &title);
-        let mut l = Lookup { path: path.clone(), words, records: None, article: None };
+        let mut l = Lookup { path: path.clone(), words, records: None, article: None, facts: quiz::facts(&r.user) };
         if let Some(old) = self.net.take() {
             old.cancel.store(true, Ordering::Relaxed);
         }
@@ -2022,7 +2040,7 @@ impl App {
             return;
         }
         let o = self.s.clips.clone();
-        let Some(preset) = clip::chosen(&self.s.presets, &o.preset).cloned() else { return };
+        let Some(preset) = clip::chosen(&self.s.presets, &o).cloned() else { return };
         self.player = None;
         struct Work {
             path: PathBuf,
@@ -2055,9 +2073,63 @@ impl App {
             let total = work.len();
             let mut number = clip::next_number(&o.folder);
             let mut cards = Vec::new();
+            let mut facts = Vec::new();
+            // The marks as they are in the files now. A copied file has brought its mark along.
+            let ids: Vec<Result<Option<String>, String>> = if o.online { work.iter().map(|x| quiz::id_of(&tags::read(&x.path)?.user)).collect() } else { Vec::new() };
+            let twins = quiz::twins(&ids.iter().map(|i| i.clone().ok().flatten()).collect::<Vec<_>>());
+            let names: Vec<String> = work.iter().map(|x| x.path.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+            let listed = if o.online { quiz::listed(&o.folder) } else { HashMap::new() };
             for (n, x) in work.into_iter().enumerate() {
                 if !w.step(n, total) {
                     break;
+                }
+                let pictures = || match &x.pics {
+                    Some(p) => p.pictures(&x.path).map(Some),
+                    None if x.has_pictures => tags::read_pictures(&x.path).map(Some),
+                    None => Ok(None),
+                };
+                if o.online {
+                    let mut made = || -> Result<PathBuf, String> {
+                        let id = match &ids[n] {
+                            Err(e) => return Err(e.clone()),
+                            Ok(id) => id.clone(),
+                        };
+                        if let Some(other) = twins[n] {
+                            let t = tr("Die Kennung ist doppelt, auch in", "The mark is used twice, also in");
+                            let what = tr("Bitte nur eine der beiden Dateien ankreuzen.", "Please check only one of the two files.");
+                            return Err(format!("{t} „{}“. {what}", names[other]));
+                        }
+                        let v = &x.values;
+                        let mut row = quiz::song_row("", &v[fields::ARTIST], &v[fields::TITLE], &x.year, &v[fields::GENRE], &x.path)?;
+                        if let Some(old) = id.as_ref().and_then(|id| listed.get(id)).filter(|old| quiz::is_other_song(old, &row)) {
+                            let t = tr("Die Kennung gehört in songs.csv schon zu einem anderen Lied:", "In songs.csv the mark already belongs to another song:");
+                            return Err(format!("{t} {} – {} ({})", old[1], old[2], old[5]));
+                        }
+                        quiz::fact_rows("", &x.user)?;
+                        let pictures = pictures()?.unwrap_or_default();
+                        let cover = pictures.iter().find(|p| p.kind == cover::FRONT).or(pictures.first());
+                        let cover = cover.map(|p| cover::prepare(p.data.clone(), quiz::COVER)).transpose()?;
+                        let id = match id {
+                            Some(id) => id,
+                            None => {
+                                let (id, data) = quiz::give_id(&x.path, &ws)?;
+                                w.send(Msg::Marked(Box::new(data)));
+                                id
+                            }
+                        };
+                        let (start, len) = x.window;
+                        let clip = clip::make(&clip::Job { source: &x.path, start, len, fade: o.fade, preset: &preset, folder: &o.folder, name: &id, replace: true, tags: None }, &ws)?;
+                        if let Some(c) = cover {
+                            crate::library::write_safely(&o.folder.join(format!("{id}.jpg")), &c.data).map_err(|e| e.to_string())?;
+                        }
+                        facts.extend(quiz::fact_rows(&id, &x.user)?);
+                        row[0] = id;
+                        cards.push(row);
+                        Ok(clip)
+                    };
+                    let result = made();
+                    w.send(Msg::Clipped(x.path, result));
+                    continue;
                 }
                 let name = clip::name(number, &x.values[fields::ARTIST], &x.values[fields::TITLE], o.hidden_names, &illegal);
                 let details = || -> Result<Changes, String> {
@@ -2066,16 +2138,12 @@ impl App {
                         fields.retain(|f| f.0 != fields::YEAR);
                         fields.push((fields::YEAR, x.year.clone()));
                     }
-                    let pictures = match &x.pics {
-                        Some(p) => Some(p.pictures(&x.path)?),
-                        None if x.has_pictures => Some(tags::read_pictures(&x.path)?),
-                        None => None,
-                    };
-                    Ok(Changes { fields, user: x.user.clone(), pictures })
+                    let user = x.user.iter().filter(|(k, _)| !quiz::is_own(k)).cloned().collect();
+                    Ok(Changes { fields, user, pictures: pictures()? })
                 };
                 let result = o.tags.then(details).transpose().and_then(|tags| {
                     let (start, len) = x.window;
-                    clip::make(&clip::Job { source: &x.path, start, len, fade: o.fade, preset: &preset, folder: &o.folder, name: &name, tags: tags.as_ref() }, &ws)
+                    clip::make(&clip::Job { source: &x.path, start, len, fade: o.fade, preset: &preset, folder: &o.folder, name: &name, replace: false, tags: tags.as_ref() }, &ws)
                 });
                 if let Ok(p) = &result {
                     let file = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -2085,11 +2153,16 @@ impl App {
                 w.send(Msg::Clipped(x.path, result));
             }
             let mut status = format!("{} {} {total} {}", cards.len(), tr("von", "of"), tr("Ausschnitten erstellt", "excerpts made"));
-            if o.list && !cards.is_empty() {
-                match clip::add_to_list(&o.folder, &cards) {
-                    Ok(p) => status += &format!(", {}: {}", tr("Kartenliste", "card list"), p.file_name().unwrap_or_default().to_string_lossy()),
+            if (o.list || o.online) && !cards.is_empty() {
+                let list = if o.online {
+                    quiz::save_tables(&o.folder, &cards, &facts, files::trash)
+                } else {
+                    clip::add_to_list(&o.folder, &cards).map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                };
+                match list {
+                    Ok(p) => status += &format!(", {}: {}", tr("Liste", "list"), p),
                     Err(e) => {
-                        let text = format!("{}: {e}", tr("Kartenliste nicht gespeichert", "Card list not saved"));
+                        let text = format!("{}: {e}", tr("Liste nicht gespeichert", "List not saved"));
                         status += &format!(". {text}");
                         w.send(Msg::Note(text));
                     }
@@ -2257,6 +2330,12 @@ impl App {
                     self.note(format!("{}: {e}", p.display()));
                 }
                 self.clips.entry(p).or_default().result = Some(r);
+            }
+            Msg::Marked(data) => {
+                if let Some(row) = self.rows.iter_mut().find(|r| r.data.path == data.path) {
+                    row.take_file(*data);
+                }
+                self.quick = None;
             }
             Msg::Status(t) => self.status = t,
             Msg::Genre(p, genre) => {
@@ -2604,6 +2683,63 @@ mod tests {
         let list = crate::lists::read_csv(&std::fs::read_to_string(out.join(clip::LIST)).unwrap(), ';', '"');
         assert_eq!(list.len(), a.rows.len() + 2);
         assert_eq!(list.last().unwrap()[2..], ["Größe?", "Ä", "1987", "Probe", "Pop"]);
+
+        // For the online quiz: named by a mark that stays, no tags, cover next to it.
+        let folder = dir.join("quiz");
+        std::fs::create_dir(&folder).unwrap();
+        a.s.clips = clip::Options { online: true, seconds: 20, folder: folder.clone(), ..Default::default() };
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1500, 1500, image::Rgba([200, 10, 10, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        a.rows[long].pics = Some(PicChange::Swap(Pic { kind: cover::FRONT, mime: "image/png".into(), description: String::new(), data: png.into_inner() }));
+        a.make_clips(&ctx);
+        wait(&mut a);
+        // The song has got its mark; what is not saved yet is still waiting.
+        let id = quiz::id_of(&tags::read(&song).unwrap().user).unwrap().unwrap();
+        assert_eq!(tags::read(&song).unwrap().values[fields::TITLE], "");
+        assert!(a.rows[long].tags_changed() && a.rows[long].values[fields::TITLE] == "Größe?" && a.rows[long].user == a.rows[long].data.user);
+        let third = result(&a);
+        assert_eq!(third, folder.join(format!("{id}.mp3")));
+        let bytes = std::fs::read(&third).unwrap();
+        assert!(!bytes.starts_with(b"ID3") && &bytes[bytes.len() - 128..][..3] != b"TAG");
+        assert!((19_900..20_200).contains(&tags::read(&third).unwrap().audio.ms));
+        let picture = image::open(folder.join(format!("{id}.jpg"))).unwrap();
+        assert_eq!((picture.width(), picture.height()), (600, 600));
+
+        // Once more with another title and a fact: the same mark, no second file or line.
+        a.rows[long].values[fields::TITLE] = "Anders".into();
+        quiz::set_facts(&mut a.rows[long].user, &[quiz::Fact { text: "Sagt \"ja\"; oder".into(), source: "https://x.de".into() }]);
+        a.make_clips(&ctx);
+        wait(&mut a);
+        assert_eq!(result(&a), third);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 4);
+        let table = |n: &str| std::fs::read_to_string(folder.join(n)).unwrap();
+        assert_eq!(table(quiz::SONGS), format!("id;interpret;titel;jahr;kategorien;quelle\r\n\"{id}\";\"Ä\";\"Anders\";\"1987\";\"Pop\";\"lang.flac\"\r\n"));
+        assert_eq!(table(quiz::FACTS), format!("id;info;quelle\r\n\"{id}\";\"Sagt \"\"ja\"\"; oder\";\"https://x.de\"\r\n"));
+
+        // Excerpts for listening do not carry the mark or the facts.
+        a.s.clips = clip::Options { seconds: 5, folder: out.clone(), ..Default::default() };
+        a.make_clips(&ctx);
+        wait(&mut a);
+        let heard = tags::read(&result(&a)).unwrap();
+        assert!(heard.values[fields::TITLE] == "Anders" && !heard.user.iter().any(|(k, _)| quiz::is_own(k)), "{:?}", heard.user);
+
+        // A copy brings the mark along; neither of the two is made then.
+        a.s.clips = clip::Options { online: true, seconds: 5, folder: folder.clone(), ..Default::default() };
+        let copy = dir.join("kopie.flac");
+        std::fs::copy(&song, &copy).unwrap();
+        a.rows.push(Row::new(tags::read(&copy).unwrap()));
+        a.clips.entry(copy.clone()).or_default().on = true;
+        a.make_clips(&ctx);
+        wait(&mut a);
+        assert!([&song, &copy].iter().all(|p| a.clips[*p].result.as_ref().unwrap().as_ref().is_err_and(|e| e.contains("doppelt"))));
+        a.rows.pop();
+        // Without a year nothing is made.
+        for f in [fields::YEAR, fields::ORIGINAL_YEAR] {
+            a.rows[long].values[f].clear();
+        }
+        a.make_clips(&ctx);
+        wait(&mut a);
+        assert!(a.clips[&song].result.clone().unwrap().is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2695,6 +2831,7 @@ mod tests {
                 words: "x".into(),
                 records: Some(Ok(online::Records { list: vec![online::Appearance { title: "A".into(), date: "1982".into(), ..Default::default() }], first: Some(1982), partial: true })),
                 article: Some(Ok(Some(online::Article { title: "A".into(), text: "== B ==\nC".into(), url: "u".into() }))),
+                facts: vec![quiz::Fact { text: "D".into(), source: "falsch".into() }],
             })),
         ] {
             a.dialog = Some(d);

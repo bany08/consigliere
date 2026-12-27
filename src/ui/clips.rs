@@ -40,6 +40,10 @@ fn input(ui: &mut Ui, value: &mut String, missing: bool, changed: bool) -> bool 
     ui.add_sized(ui.available_size(), edit).changed()
 }
 
+fn open_folder(ui: &mut Ui, o: &clip::Options, open: &mut bool) {
+    *open |= ui.add_enabled(o.folder.is_dir(), egui::Button::new(tr("Zielordner öffnen", "Open target folder"))).clicked();
+}
+
 impl App {
     pub(super) fn clips_page(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -105,14 +109,19 @@ impl App {
 
     /// Programs that are needed for the chosen format but not installed.
     fn clip_missing(&self) -> Vec<&'static str> {
-        clip::chosen(&self.s.presets, &self.s.clips.preset).map_or(vec![tr("ein Format", "a format")], |p| convert::missing(p.tool))
+        clip::chosen(&self.s.presets, &self.s.clips).map_or(vec![tr("ein Format", "a format")], |p| convert::missing(p.tool))
     }
 
     fn clip_options(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
         let missing = self.clip_missing();
+        let mut open = false;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let o = &mut self.s.clips;
+            caption(ui, tr("Wofür", "Purpose"));
+            ui.radio_value(&mut o.online, false, tr("Zum Anhören, mit Kartenliste", "For listening, with a card list"));
+            ui.radio_value(&mut o.online, true, tr("Für das Online-Quiz", "For the online quiz"));
+            ui.add_space(6.0);
             egui::Grid::new("clip times").num_columns(2).show(ui, |ui| {
                 ui.label(tr("Länge", "Length"));
                 ui.add(egui::DragValue::new(&mut o.seconds).range(5..=600).suffix(" s"));
@@ -147,10 +156,10 @@ impl App {
             ui.add_space(6.0);
 
             caption(ui, "Format");
-            let current = clip::chosen(&self.s.presets, &o.preset).map_or("", |p| p.name.as_str());
+            let current = clip::chosen(&self.s.presets, o).map_or("", |p| p.name.as_str());
             let mut chosen = None;
             egui::ComboBox::from_id_salt("clip preset").width(ui.available_width()).selected_text(current).show_ui(ui, |ui| {
-                for p in clip::usable(&self.s.presets) {
+                for p in clip::usable(&self.s.presets, o.online) {
                     if ui.selectable_label(p.name == current, &p.name).clicked() {
                         chosen = Some(p.name.clone());
                     }
@@ -165,6 +174,20 @@ impl App {
             }
             ui.add_space(6.0);
 
+            if o.online {
+                caption(ui, tr("Das entsteht im Zielordner", "What the target folder gets"));
+                for t in [
+                    tr("• Je Lied eine MP3 ohne Tags. Ihr Name ist eine Kennung, die nichts verrät.", "• An MP3 without tags for every song. Its name is a mark that gives nothing away."),
+                    tr("• Das Titelbild unter demselben Namen als JPG, höchstens 600 Punkte groß, falls die Datei eines hat.", "• The cover under the same name as JPG, up to 600 pixels, if the file has one."),
+                    tr("• „songs.csv“ mit Kennung, Interpret, Titel, Jahr, Kategorien (aus dem Genre) und Name der Musikdatei, „infos.csv“ mit den eigenen Infos (🔎).", "• \"songs.csv\" with mark, artist, title, year, categories (from the genre) and name of the music file, \"infos.csv\" with your own facts (🔎)."),
+                    tr("Beim ersten Mal wird die Kennung in der Musikdatei gespeichert und bleibt dann. Noch einmal erstellt, ersetzt ein Lied seinen alten Ausschnitt und seine Zeilen.", "The first time, the mark is saved in the music file and stays. Made again, a song replaces its old excerpt and its lines."),
+                ] {
+                    ui.add(egui::Label::new(RichText::new(t).weak()).wrap());
+                }
+                ui.add_space(8.0);
+                open_folder(ui, o, &mut open);
+                return;
+            }
             caption(ui, tr("Dateinamen", "Filenames"));
             ui.radio_value(&mut o.hidden_names, false, tr("001 - Künstler - Titel", "001 - Artist - Title"));
             ui.radio_value(&mut o.hidden_names, true, tr("001 (verrät nichts)", "001 (gives nothing away)"));
@@ -178,11 +201,12 @@ impl App {
                 "Table \"Kartenliste.csv\" with number, file, title, artist, year, film and genre. Further excerpts are added to it.",
             ));
             ui.add_space(8.0);
-            if ui.add_enabled(o.folder.is_dir(), egui::Button::new(tr("Zielordner öffnen", "Open target folder"))).clicked() {
-                let p = o.folder.clone();
-                open_external(self, &p);
-            }
+            open_folder(ui, o, &mut open);
         });
+        if open {
+            let p = self.s.clips.folder.clone();
+            open_external(self, &p);
+        }
     }
 
     fn clip_list(&mut self, ui: &mut Ui) {

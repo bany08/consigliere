@@ -16,9 +16,12 @@ use crate::text::{self, IllegalRules};
 /// The list next to the excerpts. The name is the same in both languages, so that it is found again.
 pub const LIST: &str = "Kartenliste.csv";
 
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
+    /// For the online quiz: `id.mp3` without tags, `id.jpg` and two tables.
+    pub online: bool,
     pub seconds: u32,
     /// Where an excerpt starts if the song has no place of its own.
     pub start: u32,
@@ -34,18 +37,18 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { seconds: 60, start: 30, fade: true, hidden_names: false, tags: true, list: true, folder: PathBuf::new(), preset: String::new() }
+        Options { online: false, seconds: 60, start: 30, fade: true, hidden_names: false, tags: true, list: true, folder: PathBuf::new(), preset: String::new() }
     }
 }
 
-/// Formats that can hold title, artist and so on.
-pub fn usable(presets: &[Preset]) -> impl Iterator<Item = &Preset> {
-    presets.iter().filter(|p| p.tool != Tool::Wav)
+/// Formats that can hold title, artist and so on. The online quiz takes only MP3.
+pub fn usable(presets: &[Preset], online: bool) -> impl Iterator<Item = &Preset> {
+    presets.iter().filter(move |p| if online { p.tool == Tool::Lame } else { p.tool != Tool::Wav })
 }
 
 /// The format of that name, otherwise the first usable one.
-pub fn chosen<'a>(presets: &'a [Preset], name: &str) -> Option<&'a Preset> {
-    usable(presets).find(|p| p.name == name).or(usable(presets).next())
+pub fn chosen<'a>(presets: &'a [Preset], o: &Options) -> Option<&'a Preset> {
+    usable(presets, o.online).find(|p| p.name == o.preset).or(usable(presets, o.online).next())
 }
 
 /// What was chosen for one song. It is kept while other folders are looked at.
@@ -112,6 +115,8 @@ pub struct Job<'a> {
     pub preset: &'a Preset,
     pub folder: &'a Path,
     pub name: &'a str,
+    /// Takes the place of an earlier excerpt of this name.
+    pub replace: bool,
     /// `None` leaves the new file without any details.
     pub tags: Option<&'a Changes>,
 }
@@ -136,7 +141,8 @@ pub fn make(j: &Job, ws: &WriteSettings) -> Result<PathBuf> {
     if let Some(t) = j.tags {
         tags::write(&half.0, t, ws)?;
     }
-    let target = convert::free_name(j.folder, j.name, j.preset.tool.extension());
+    let extension = j.preset.tool.extension();
+    let target = if j.replace { j.folder.join(format!("{}.{extension}", j.name)) } else { convert::free_name(j.folder, j.name, extension) };
     std::fs::rename(&half.0, &target).map_err(|e| e.to_string())?;
     Ok(target)
 }

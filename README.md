@@ -94,7 +94,8 @@ Ein Ordner lässt sich gleich mitgeben: `./target/release/consigliere ~/Musik`
 Bei einzelnen Liedern hilft 🔎 weiter, siehe unten.
 
 Vorgegeben sind 60 Sekunden ab 0:30, sanft ein- und ausgeblendet. Die Dateinamen können aus Künstler und
-Titel bestehen oder nur aus einer Nummer, die nichts verrät. Die Lieder selbst werden dabei nicht verändert.
+Titel bestehen oder nur aus einer Nummer, die nichts verrät. Die Lieder selbst werden dabei nicht verändert; nur der
+Export für ein Online-Quiz speichert darin eine Kennung.
 
 Auf Wunsch entsteht dazu die Tabelle `Kartenliste.csv` (UTF-8, durch Strichpunkte getrennt) mit diesen Spalten:
 
@@ -103,6 +104,33 @@ Nr;Dateiname;Titel;Künstler;Jahr;Film/Serie;Genre
 ```
 
 Weitere Ausschnitte werden hinten angehängt.
+
+### Export für ein Online-Quiz
+
+Steht rechts unter **Wofür** die Auswahl **Für das Online-Quiz**, entstehen Dateien, die sich in eine Datenbank übernehmen
+lassen:
+
+| Datei | Inhalt |
+|---|---|
+| `<id>.mp3` | der Ausschnitt, ohne Tags |
+| `<id>.jpg` | das Titelbild mit höchstens 600 × 600 Bildpunkten, falls die Musikdatei eines hat |
+| `songs.csv` | `id;interpret;titel;jahr;kategorien;quelle` |
+| `infos.csv` | `id;info;quelle`, eine Zeile je Info |
+
+Beide Tabellen sind UTF-8 ohne BOM, durch Strichpunkte getrennt, alle Werte in doppelten Anführungszeichen.
+
+- **Kennung:** Die `id` hat 16 zufällige Zeichen aus 0-9 und a-f und beginnt mit einem Buchstaben. Beim ersten Export wird
+  sie im Feld `QUIZ_ID` der Musikdatei gespeichert und danach nicht mehr geändert; **Rückgängig** nimmt sie nicht zurück.
+  Verloren geht sie, wenn alle Tags entfernt werden.
+- **Doppelte Kennungen:** Eine kopierte Musikdatei bringt ihre Kennung mit. Sind beide angekreuzt, wird keine von beiden
+  exportiert, sondern beide gemeldet. Ist die Kopie in Wirklichkeit ein anderes Lied, dort das Feld `QUIZ_ID` löschen.
+- **Noch einmal exportiert,** ersetzt ein Lied seine Dateien und seine Zeilen in beiden Tabellen. Von Hand eingetragene
+  Kategorien bleiben, solange das Feld „Genre“ leer ist. Fallen Infos weg, kommt die alte `infos.csv` in den Papierkorb.
+- **Kategorien** kommen aus dem Feld „Genre“, mehrere durch Komma getrennt. `quelle` ist in `songs.csv` der Name der
+  Musikdatei, in `infos.csv` ein Link.
+- **Eigene Infos** werden bei **Zum Lied nachschlagen** eingetippt (höchstens 1000 Zeichen). Mit **Aktualisieren** kommen
+  sie auch in die Musikdatei (`QUIZ_INFO_1`, `QUIZ_INFO_1_QUELLE` und so weiter).
+- Lieder ohne Titel, Künstler oder Jahr werden nicht exportiert, sondern gemeldet.
 
 ### Zum Lied nachschlagen
 
@@ -118,6 +146,7 @@ mit Strg+L.
 - **Links** stehen die Veröffentlichungen laut MusicBrainz, die älteste zuerst. Grün ist, was im ersten Jahr
   erschien (ohne Sampler), und das erste reguläre Album. **Jahr** übernimmt nur das Jahr, **Album + Jahr** auch das Album. Das Titelbild bleibt dabei, wie es ist.
 - **Rechts** steht der Wikipedia-Artikel über das Lied, falls es einen gibt.
+- **Darunter** ist Platz für eigene Infos fürs Online-Quiz. Der Link zum Artikel wird als Quelle vorgeschlagen.
 - **Oben** öffnen Knöpfe die passende Suche bei Google, Wikipedia, Discogs oder YouTube im eigenen Browser.
 
 Alles lässt sich dort auch von Hand ändern. In die Datei kommt es wie immer erst mit **Aktualisieren**.
@@ -140,7 +169,8 @@ Alles lässt sich dort auch von Hand ändern. In die Datei kommt es wie immer er
   **Tags entfernen**. Das geht für die letzten Schritte und nur, bis das Programm beendet wird.
 - Gespeichert wird zuerst in eine zweite Datei. Sie ersetzt die alte nur, wenn der Ton unverändert ist und alle Angaben
   richtig angekommen sind.
-- Gelöschte und ersetzte Dateien landen im Papierkorb.
+- Gelöschte und ersetzte Dateien landen im Papierkorb; nur der Export für das Online-Quiz überschreibt seine eigenen
+  früheren Dateien.
 - Ins Internet geht das Programm nur für die Suche. Gesendet werden die Suchwörter, zum Beispiel Künstler und
   Titel, an [MusicBrainz](https://musicbrainz.org); Titelbilder kommen vom
   [Cover Art Archive](https://coverartarchive.org). „Zum Lied nachschlagen“ fragt außerdem
