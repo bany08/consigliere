@@ -185,6 +185,7 @@ Können Künstler, Titel und Jahr stimmen? **Angaben prüfen** beantwortet das f
   nicht die Musik: Steckt in der Datei ein ganz anderes Lied, fällt das nicht auf.
 - Gemeint ist das Jahr der ersten Veröffentlichung. Ein anderes wird als „Originaljahr“ vorgeschlagen, das Jahr des Albums
   bleibt.
+- Ein Doppelklick auf Künstler, Titel oder Jahr ändert den Wert gleich im Fenster: Eingabe übernimmt, Esc verwirft.
 - **Stimmt so** verwirft einen Vorschlag. Die Ergebnisse stehen auch in der Spalte „Prüfung“ und gelten, bis der Ordner neu
   eingelesen wird.
 - Je Lied dauert es einige Sekunden, bei überlastetem Dienst auch eine halbe Minute. **Abbrechen** behält, was schon

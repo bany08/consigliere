@@ -126,6 +126,26 @@ impl Row {
         self.result = None;
     }
 
+    /// A value typed by hand. `false` if it is no year.
+    pub fn type_value(&mut self, which: usize, text: &str) -> bool {
+        let text = text.trim();
+        if self.check_values()[which] == text {
+            return true;
+        }
+        match which {
+            0 => self.values[fields::ARTIST] = text.into(),
+            1 => self.values[fields::TITLE] = text.into(),
+            _ if text.is_empty() => {
+                let f = self.year_field();
+                self.values[f].clear();
+            }
+            _ if text.len() == 4 && crate::clip::year(text).is_some() => self.take_year(text),
+            _ => return false,
+        }
+        self.result = None;
+        true
+    }
+
     pub fn declare_right(&mut self) {
         let now = self.check_values();
         if let Some(c) = &mut self.check {
@@ -343,6 +363,10 @@ mod tests {
         assert_eq!(r.check_state(), Some(State::Changed));
         r.declare_right();
         assert_eq!(r.check_state(), Some(State::Fits));
+        // Typed by hand.
+        assert!(r.type_value(0, " Andere ") && r.type_value(2, "1983") && !r.type_value(2, "83") && !r.type_value(2, "1983/84"));
+        assert_eq!((r.check_values(), r.check_state()), (v("Andere", "Neu", "1983"), Some(State::Changed)));
+        assert_eq!(r.values[fields::YEAR], "2004");
     }
 
     fn live(asked: Values, want: [Option<&str>; 3], known: bool) {

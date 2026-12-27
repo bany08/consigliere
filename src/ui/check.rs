@@ -1,6 +1,7 @@
 //! Window with the verdicts on artist, title and year, and the proposals to take over.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_extras::{Column as Width, TableBuilder};
@@ -21,6 +22,9 @@ pub fn state_color(s: State) -> Color32 {
 enum Act {
     Take(usize, usize),
     Keep(usize),
+    Edit(usize, usize),
+    /// The typing is over; `false` drops the text.
+    Typed(usize, bool),
     LookUp(usize),
     Browse(String),
 }
@@ -31,7 +35,7 @@ fn value(ui: &mut Ui, now: &str, proposal: Option<&str>, free: bool) -> bool {
     ui.vertical(|ui| {
         ui.add_space(2.0);
         let t = if now.is_empty() { RichText::new(tr("fehlt", "missing")).color(colors::bad()) } else { RichText::new(now) };
-        ui.add(egui::Label::new(t).truncate()).on_hover_text(now);
+        ui.add(egui::Label::new(t).truncate().selectable(false).sense(egui::Sense::hover())).on_hover_text(format!("{now}\n{}", tr("Doppelklick: ändern", "Double click: edit")));
         if let Some(p) = proposal {
             let button = egui::Button::new(RichText::new(format!("→ {p}")).strong()).small().truncate();
             clicked = ui.add_enabled(free, button).on_hover_text(format!("{}: {p}", tr("Übernehmen", "Take over"))).clicked();
@@ -44,7 +48,7 @@ impl App {
     pub fn open_check(&mut self, rows: &[usize]) {
         self.finish_edit();
         let paths = rows.iter().map(|&i| self.rows[i].data.path.clone()).collect();
-        self.dialog = Some(Dialog::Check(CheckView { paths, only_open: false }));
+        self.dialog = Some(Dialog::Check(CheckView { paths, ..Default::default() }));
     }
 
     pub(super) fn check_view(&mut self, ui: &mut Ui, v: &mut CheckView) -> bool {
@@ -126,19 +130,27 @@ impl App {
                     stay = false;
                 }
                 let t = tr(
-                    "In die Dateien kommt alles erst mit „Aktualisieren“ (F8). Ein anderes Jahr wird als Originaljahr eingetragen, das Jahr des Albums bleibt.",
-                    "\"Update\" (F8) writes to the files. Another year is entered as original year, the year of the album stays.",
+                    "Doppelklick auf Künstler, Titel oder Jahr ändert den Wert. In die Dateien kommt alles erst mit „Aktualisieren“ (F8). Ein anderes Jahr wird als Originaljahr eingetragen, das Jahr des Albums bleibt.",
+                    "Double click artist, title or year to edit. \"Update\" (F8) writes to the files. Another year is entered as original year, the year of the album stays.",
                 );
                 ui.add(egui::Label::new(RichText::new(t).size(11.5).weak()).wrap());
             });
         });
         let mut act = None;
         let facts = |r: &Row| self.share.facts(&r.data.path).len();
-        check_table(ui, &self.rows, &list, free, &facts, &mut act);
+        check_table(ui, &self.rows, &list, free, &facts, &mut v.editing, &mut act);
         match act {
             Some(Act::Take(i, f)) => {
                 self.rows[i].take_proposal(f);
                 self.decided(i);
+            }
+            Some(Act::Edit(i, f)) => v.editing = Some((self.rows[i].data.path.clone(), f, self.rows[i].check_values()[f].clone())),
+            Some(Act::Typed(i, keep)) => {
+                if let Some((_, f, text)) = v.editing.take().filter(|_| keep) {
+                    if !self.rows[i].type_value(f, &text) {
+                        self.status = tr("Das Jahr braucht vier Ziffern.", "The year needs four digits.").into();
+                    }
+                }
             }
             Some(Act::Keep(i)) => {
                 self.rows[i].declare_right();
@@ -148,13 +160,13 @@ impl App {
             Some(Act::LookUp(i)) => {
                 self.look_up(&ctx, i);
                 if let Some(Dialog::Lookup(l)) = &mut self.dialog {
-                    l.back = Some(CheckView { paths: std::mem::take(&mut v.paths), only_open: v.only_open });
+                    l.back = Some(std::mem::take(v));
                 }
             }
             None => {}
         }
         if connect {
-            self.dialog = Some(Dialog::Claude(Some(CheckView { paths: std::mem::take(&mut v.paths), only_open: v.only_open })));
+            self.dialog = Some(Dialog::Claude(Some(std::mem::take(v))));
         }
         stay
     }
@@ -207,11 +219,12 @@ pub fn connect(ui: &mut Ui) -> bool {
     stay
 }
 
-fn check_table(ui: &mut Ui, rows: &[Row], list: &[usize], free: bool, facts: &dyn Fn(&Row) -> usize, act: &mut Option<Act>) {
+fn check_table(ui: &mut Ui, rows: &[Row], list: &[usize], free: bool, facts: &dyn Fn(&Row) -> usize, editing: &mut Option<(PathBuf, usize, String)>, act: &mut Option<Act>) {
     TableBuilder::new(ui)
         .id_salt("checks")
         .striped(true)
         .auto_shrink(false)
+        .sense(egui::Sense::click())
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
         .column(Width::exact(96.0))
         .column(Width::initial(180.0).at_least(160.0).clip(true).resizable(true))
@@ -238,11 +251,28 @@ fn check_table(ui: &mut Ui, rows: &[Row], list: &[usize], free: bool, facts: &dy
                 });
                 let proposals = row.proposals();
                 for (f, now) in row.check_values().iter().enumerate() {
-                    line.col(|ui| {
-                        if value(ui, now, proposals[f].as_deref(), free) {
-                            *act = Some(Act::Take(i, f));
+                    let typed = editing.as_mut().filter(|e| e.0 == row.data.path && e.1 == f && free);
+                    let here = typed.is_some();
+                    let (_, cell) = line.col(|ui| match typed {
+                        Some((_, _, text)) => {
+                            let id = egui::Id::unique(("check edit", &row.data.path, f));
+                            let new = ui.memory(|m| !m.has_focus(id)) && ui.ctx().read_response(id).is_none();
+                            let r = ui.add(egui::TextEdit::singleline(text).id(id).desired_width(ui.available_width() - 8.0));
+                            if new {
+                                r.request_focus();
+                            } else if r.lost_focus() {
+                                *act = Some(Act::Typed(i, !ui.input(|i| i.key_pressed(egui::Key::Escape))));
+                            }
+                        }
+                        None => {
+                            if value(ui, now, proposals[f].as_deref(), free) {
+                                *act = Some(Act::Take(i, f));
+                            }
                         }
                     });
+                    if cell.double_clicked() && free && !here {
+                        *act = Some(Act::Edit(i, f));
+                    }
                 }
                 line.col(|ui| {
                     ui.vertical(|ui| {
@@ -278,11 +308,67 @@ fn check_table(ui: &mut Ui, rows: &[Row], list: &[usize], free: bool, facts: &dy
                             *act = Some(Act::LookUp(i));
                         }
                         let hint = tr("Die jetzigen Angaben stimmen, Vorschläge verwerfen", "The present values are right, drop the proposals");
-                        if matches!(state, Some(State::Doubt | State::Unknown)) && ui.button(tr("Stimmt so", "It's right")).on_hover_text(hint).clicked() {
+                        if matches!(state, Some(State::Doubt | State::Unknown | State::Changed)) && ui.button(tr("Stimmt so", "It's right")).on_hover_text(hint).clicked() {
                             *act = Some(Act::Keep(i));
                         }
                     });
                 });
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fields;
+    use eframe::App as _;
+    use egui::{Event, Key, PointerButton, Pos2};
+
+    /// Draws one frame and returns where a text is on the screen.
+    fn frame(ctx: &egui::Context, a: &mut App, time: &mut f64, events: Vec<Event>, text: &str) -> Option<Pos2> {
+        fn find(s: &egui::Shape, text: &str) -> Option<Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() * 0.5),
+                egui::Shape::Vec(v) => v.iter().rev().find_map(|s| find(s, text)),
+                _ => None,
+            }
+        }
+        *time += 0.05;
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1300.0, 850.0));
+        let mut f = eframe::Frame::_new_kittest();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(*time), events, ..Default::default() }, |ui| {
+            a.logic(&ui.ctx().clone(), &mut f);
+            a.ui(ui, &mut f);
+        });
+        out.textures_delta.clear();
+        out.shapes.iter().rev().find_map(|s| find(&s.shape, text))
+    }
+
+    fn key(key: Key) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }
+    }
+
+    #[test]
+    fn a_double_click_edits_a_value() {
+        let (dir, _) = crate::tags::tests::samples("typed");
+        let (ctx, mut a) = crate::app::tests::app_in(&dir);
+        (a.rows[1].values[fields::ARTIST], a.rows[1].values[fields::TITLE]) = ("Band".into(), "Altes Lied".into());
+        // Only the window shows it.
+        a.page = crate::app::Page::Restructure;
+        a.open_check(&[0, 1]);
+        let mut time = 1.0;
+        let mut edit = |a: &mut App, last: Key| {
+            let pos = (0..4).filter_map(|_| frame(&ctx, a, &mut time, Vec::new(), "Altes Lied")).last().expect("the title is shown");
+            let click = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            for events in [vec![Event::PointerMoved(pos)], vec![click(true)], vec![click(false)], vec![click(true)], vec![click(false)], vec![], vec![Event::Text(" neu".into())], vec![key(last)], vec![], vec![]] {
+                frame(&ctx, a, &mut time, events, "");
+            }
+            assert!(matches!(&a.dialog, Some(Dialog::Check(v)) if v.editing.is_none()));
+        };
+        edit(&mut a, Key::Escape);
+        assert_eq!(a.rows[1].values[fields::TITLE], "Altes Lied");
+        edit(&mut a, Key::Enter);
+        assert_eq!(a.rows[1].values[fields::TITLE], "Altes Lied neu");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

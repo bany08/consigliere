@@ -282,6 +282,8 @@ pub struct CheckView {
     pub paths: Vec<PathBuf>,
     /// Hides the songs that are fine.
     pub only_open: bool,
+    /// Song, value (artist, title, year) and text while it is typed.
+    pub editing: Option<(PathBuf, usize, String)>,
 }
 
 /// The window that shows what is known about one song.
@@ -2998,7 +3000,7 @@ pub mod tests {
                 back: None,
             })),
             Dialog::Claude(None),
-            Dialog::Check(CheckView { paths: a.rows.iter().map(|r| r.data.path.clone()).collect(), only_open: true }),
+            Dialog::Check(CheckView { paths: a.rows.iter().map(|r| r.data.path.clone()).collect(), only_open: true, editing: Some((a.rows[0].data.path.clone(), 1, "x".into())) }),
         ] {
             a.dialog = Some(d);
             draw(&mut a);
