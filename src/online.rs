@@ -71,32 +71,30 @@ fn get(url: &str, query: &[(&str, &str)]) -> Result<Value> {
     let mut pause = 1;
     loop {
         wait_turn();
-        let mut request = agent().get(url).header("Accept", "application/json");
+        let mut request = agent().get(url).config().http_status_as_error(false).build().header("Accept", "application/json");
         for (k, v) in query {
             request = request.query(k, v);
         }
-        match request.call() {
-            Ok(mut r) => {
-                let v: Value = r.body_mut().read_json().map_err(|e| e.to_string())?;
+        let mut answer = request.call().map_err(|e| e.to_string())?;
+        let status = answer.status().as_u16();
+        let asked = answer.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+        let problem = match status {
+            200..=299 => {
+                let v: Value = answer.body_mut().read_json().map_err(|e| e.to_string())?;
                 // Wikipedia reports problems inside a regular answer.
                 match v["error"]["code"].as_str() {
                     None => return Ok(v),
-                    Some(_) if pause <= 16 => {
-                        std::thread::sleep(Duration::from_secs(pause));
-                        pause *= 2;
-                    }
-                    Some(code) => return Err(format!("{}: {code}", tr("Der Dienst meldet einen Fehler", "The service reports an error"))),
+                    Some(code) => format!("{}: {code}", tr("Der Dienst meldet einen Fehler", "The service reports an error")),
                 }
             }
-            Err(ureq::Error::StatusCode(429 | 503)) if pause <= 16 => {
-                std::thread::sleep(Duration::from_secs(pause));
-                pause *= 2;
-            }
-            Err(ureq::Error::StatusCode(429 | 503)) => {
-                return Err(tr("Der Dienst ist gerade überlastet. Bitte später noch einmal versuchen.", "The service is busy. Please try again later.").into())
-            }
-            Err(e) => return Err(e.to_string()),
+            429 | 503 => tr("Der Dienst ist gerade überlastet. Bitte später noch einmal versuchen.", "The service is busy. Please try again later.").to_string(),
+            _ => return Err(format!("{}: {status}", tr("Der Dienst meldet einen Fehler", "The service reports an error"))),
+        };
+        if pause > 16 {
+            return Err(problem);
         }
+        std::thread::sleep(Duration::from_secs(asked.unwrap_or(0).clamp(pause, 30)));
+        pause *= 2;
     }
 }
 
@@ -308,7 +306,8 @@ impl Article {
 
 /// The article about a song in the given language ("de", "en"), if there is one.
 pub fn article(artist: &str, title: &str, language: &str) -> Result<Option<Article>> {
-    let (artist, title) = (main_artist(artist), plain_title(title));
+    let artist = main_artist(artist);
+    let title = bare_title(&artist, title);
     if letters(&title).is_empty() || letters(&artist).is_empty() {
         return Ok(None);
     }
@@ -330,14 +329,18 @@ pub fn article(artist: &str, title: &str, language: &str) -> Result<Option<Artic
 
 /// Songs share their names with albums and films, so the beginning of the text decides.
 fn best_article(v: &Value, artist: &str, title: &str) -> Option<(String, Article)> {
-    static SONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\blied\b|song\b|\bsingle\b|ballade\b|\bballad\b|instrumental").expect("fixed pattern"));
+    static SONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\blied\b|song\b|\bsingle\b|ballade\b|\bballad\b|instrumental|hits?\b|musikstück|\bschlager\b|komposition\b|\btrack\b").expect("fixed pattern"));
     static OTHER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)album\b|kompilation|compilation|soundtrack|\bfilm|musical\b").expect("fixed pattern"));
-    let (artist, title) = (letters(artist), letters(title));
+    let title = letters(&unaccented(title));
+    // One of several artists is enough: "A & B" is "A und B" elsewhere.
+    let artists: Vec<String> = std::iter::once(artist).chain(artist.split(['&', ',', '/', '+'])).map(|a| letters(&unaccented(a))).filter(|a| a.chars().count() > 1).collect();
     let mut best: Option<(i32, String, Article)> = None;
     for p in list(&v["query"]["pages"]).iter().filter(|p| p["pageprops"]["disambiguation"].is_null()) {
         let (name, text) = (s(&p["title"]), s(&p["extract"]));
         let (short, remark) = name.split_once(" (").unwrap_or((&name, ""));
-        if letters(short) != title && letters(&name) != title || !letters(&format!("{name} {text}")).contains(&artist) {
+        let same = [short, name.as_str(), &without_brackets(&name)].iter().any(|n| letters(&unaccented(n)) == title);
+        let all = letters(&unaccented(&format!("{name} {text}")));
+        if !same || !artists.iter().any(|a| all.contains(a)) {
             continue;
         }
         let start: String = text.chars().take(200).collect();
@@ -346,7 +349,9 @@ fn best_article(v: &Value, artist: &str, title: &str) -> Option<(String, Article
             + match (place(&SONG), place(&OTHER)) {
                 (Some(a), Some(b)) if a > b => -1,
                 (Some(_), _) => 2,
-                (None, _) => -2,
+                (None, Some(_)) => -2,
+                // Named like the song and about the artist.
+                (None, None) => 1,
             };
         if points > 0 && best.as_ref().is_none_or(|b| b.0 < points) {
             best = Some((points, p["pageid"].to_string(), Article { title: name.clone(), text, url: s(&p["fullurl"]) }));
@@ -442,6 +447,40 @@ fn plain_title(title: &str) -> String {
     static EXTRA: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\s*(?:[(\[][^)\]]*\b(?:{NOISE})[^)\]]*[)\]]|\s-\s[^-]*\bremaster(?:ed)?\b.*$)")).expect("fixed pattern"));
     let short = EXTRA.replace_all(title, "").trim().to_string();
     if short.is_empty() { title.trim().to_string() } else { short }
+}
+
+/// The title as an article about the song would have it: without "(Live)", " - 2011 Mix" or the artist in front.
+fn bare_title(artist: &str, title: &str) -> String {
+    let title = plain_title(title);
+    let title = match title.split_once(" - ") {
+        Some((a, rest)) if letters(a) == letters(artist) => rest,
+        Some((first, _)) => first,
+        None => &title,
+    };
+    without_brackets(title)
+}
+
+/// Removes everything in brackets, unless nothing would be left.
+fn without_brackets(s: &str) -> String {
+    static BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*(?:\([^)]*\)|\[[^\]]*\])\s*").expect("fixed pattern"));
+    let short = BRACKETS.replace_all(s, " ").trim().to_string();
+    if short.is_empty() { s.trim().to_string() } else { short }
+}
+
+/// "Beyoncé" and "Beyonce" are the same name.
+fn unaccented(s: &str) -> String {
+    let plain = |c: char| match c {
+        'à'..='å' => 'a',
+        'ç' => 'c',
+        'è'..='ë' => 'e',
+        'ì'..='ï' => 'i',
+        'ñ' => 'n',
+        'ò'..='ö' | 'ø' => 'o',
+        'ù'..='ü' => 'u',
+        'ý' | 'ÿ' => 'y',
+        c => c,
+    };
+    s.to_lowercase().chars().map(plain).collect()
 }
 
 /// The artist without guests: "A feat. B" gives A.
@@ -695,6 +734,14 @@ mod tests {
         assert_eq!(best(vec![page(1, "Lied zwei", "Ein Popsong von Band.")], "Band", "Lied"), None);
         assert_eq!(best(vec![page(1, "Lied (Film)", "Lied ist ein Film über Band mit dem Song Lied.")], "Band", "Lied"), None);
         assert_eq!(best(vec![page(1, "Lied", "Lied ist ein Rocksong, der als Auskopplung aus dem Album X von Band erschien.")], "Band", "Lied"), Some("1".into()));
+        // Not every article says "Lied"; names are written in different ways.
+        assert_eq!(best(vec![page(1, "Lied", "Lied ist einer der bekanntesten Hits von Band.")], "Band", "Lied"), Some("1".into()));
+        assert_eq!(best(vec![page(1, "(Mein) Lied", "Ein Popsong von Bänd und Andere.")], "Band & Andere", "Lied"), Some("1".into()));
+        assert_eq!(best(vec![page(1, "Lied", "Lied erschien 1982 und stammt von Band.")], "Band", "Lied"), Some("1".into()));
+        for title in ["Lied", "Lied (Live)", "Lied [Extended Mix]", "Lied - 2011 Mix", "Band - Lied", "(Mein) Lied"] {
+            assert_eq!(bare_title("Band", title), "Lied");
+        }
+        assert_eq!(bare_title("Band", "(Lied)"), "(Lied)");
         assert_eq!(address("https://x/?q=", " Größe & Co "), "https://x/?q=Gr%C3%B6%C3%9Fe+%26+Co");
         let year = |t: &str| Article { text: t.into(), ..Default::default() }.year();
         assert_eq!((year("Das Lied erschien im Mai 1982, 2004 noch einmal."), year("Ein Lied, 19 Wochen auf Platz 1.")), (Some(1982), None));
@@ -772,6 +819,22 @@ mod tests {
     #[ignore]
     fn live_song_survivor() {
         look_up("Survivor", "Eye of the Tiger", 1982, "Eye of the Tiger");
+    }
+
+    /// Articles only; pauses, because the server allows only a few questions in a row.
+    #[test]
+    #[ignore]
+    fn live_articles() {
+        let mut missing = Vec::new();
+        for (artist, title) in [("Bryan Adams", "Summer of '69"), ("Bill Medley & Jennifer Warnes", "(I've Had) The Time of My Life"), ("Falco", "Rock Me Amadeus (Salieri Version)"),
+            ("a-ha", "Take On Me - 2016 Remaster"), ("Udo Jurgens", "Griechischer Wein"), ("Simple Minds", "Don't You (Forget About Me) [Live]")] {
+            let a = article(artist, title, "de");
+            println!("{artist} - {title}: {:?}", a.as_ref().map(|a| a.as_ref().map(|a| (&a.title, a.year(), a.text.len()))));
+            if !matches!(a, Ok(Some(_))) {
+                missing.push(title);
+            }
+        }
+        assert!(missing.is_empty(), "{missing:?}");
     }
 
     #[test]
