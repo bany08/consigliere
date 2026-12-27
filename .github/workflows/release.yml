@@ -129,8 +129,12 @@ jobs:
           # What was signed must fit the key that the package brings along.
           gpg --batch --dearmor --output key.gpg packaging/apt-key.asc
           gpgv --keyring ./key.gpg site/dists/stable/InRelease > /dev/null
+      # A name of its own for every try; two of the same name would stop a repeated run.
       - uses: actions/upload-pages-artifact@v5
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: site
       - id: deploy
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
