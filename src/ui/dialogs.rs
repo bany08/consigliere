@@ -29,6 +29,7 @@ impl App {
             Dialog::Preview { .. } => (tr("Vorschau der Änderungen", "Preview of the changes"), [860.0, 520.0]),
             Dialog::Import { .. } => (tr("Tabelle einlesen", "Import table"), [560.0, 460.0]),
             Dialog::Lookup(_) => (tr("Zum Lied nachschlagen", "Look up the song"), [940.0, 620.0]),
+            Dialog::Check(_) => (tr("Angaben prüfen", "Check details"), [1040.0, 600.0]),
             Dialog::Properties(_) => (tr("Eigenschaften", "Properties"), [480.0, 380.0]),
             Dialog::Confirm { .. } => (tr("Bitte bestätigen", "Please confirm"), [420.0, 130.0]),
         };
@@ -53,6 +54,7 @@ impl App {
                     Dialog::Preview { lines, what } => self.preview(ui, lines, *what),
                     Dialog::Import { head, rows, map } => self.import_view(ui, head, rows, map),
                     Dialog::Lookup(l) => self.lookup_view(ui, l),
+                    Dialog::Check(v) => self.check_view(ui, v),
                     Dialog::Properties(row) => self.properties(ui, *row),
                     Dialog::Confirm { text, yes } => {
                         ui.add(egui::Label::new(text.as_str()).wrap());
@@ -72,8 +74,12 @@ impl App {
                     }
                 };
             });
-        if keep && open && self.dialog.is_none() {
-            self.dialog = Some(d);
+        match (&mut self.dialog, d) {
+            (None, d) if keep && open => self.dialog = Some(d),
+            (None, Dialog::Lookup(l)) => self.dialog = l.back.map(Dialog::Check),
+            // On to the next song.
+            (Some(Dialog::Lookup(new)), Dialog::Lookup(old)) => new.back = old.back,
+            _ => {}
         }
     }
 
@@ -579,7 +585,7 @@ impl App {
                 });
             }
             _ => {
-                ui.add(egui::Label::new(tr("Gesucht wird bei MusicBrainz, Titelbilder kommen vom Cover Art Archive. Übertragen werden nur die Suchwörter.", "Searches use MusicBrainz, covers come from the Cover Art Archive. Only the search words are sent.")).wrap());
+                ui.add(egui::Label::new(tr("Gesucht wird bei MusicBrainz, Titelbilder kommen vom Cover Art Archive, Artikel über Lieder von Wikipedia. Übertragen werden nur die Suchwörter.", "Searches use MusicBrainz, covers come from the Cover Art Archive, articles about songs from Wikipedia. Only the search words are sent.")).wrap());
                 egui::Grid::new("online options").num_columns(2).show(ui, |ui| {
                     ui.label(tr("Höchstens Treffer", "Maximum matches"));
                     ui.add(egui::DragValue::new(&mut s.mb_limit).range(1..=100));

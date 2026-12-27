@@ -166,6 +166,29 @@ mit Strg+L.
 
 Alles lässt sich dort auch von Hand ändern. In die Datei kommt es wie immer erst mit **Aktualisieren**.
 
+### Angaben prüfen
+
+Können Künstler, Titel und Jahr stimmen? **Angaben prüfen** beantwortet das für viele Lieder auf einmal: unter
+**Werkzeuge**, mit einem Rechtsklick in der Liste oder im Bereich **Ausschnitte** für die angekreuzten Lieder.
+
+![Angaben prüfen](docs/pruefen.png)
+
+| Ergebnis | Bedeutung |
+|---|---|
+| passt | MusicBrainz oder Wikipedia bestätigt die Angaben. |
+| zweifelhaft | Beide sagen etwas anderes. Darunter steht ein Vorschlag, der sich anklicken lässt, daneben die Quelle. |
+| nicht gefunden | Kein Dienst kennt das Lied. Falsch muss es deshalb nicht sein. |
+| keine Antwort | Der Dienst war überlastet. **Prüfen** fragt nur bei diesen Liedern noch einmal. |
+
+- Erkannt werden ein falsches Jahr, vertauschte Künstler und Titel sowie Schreibfehler. Verglichen werden nur die Angaben,
+  nicht die Musik: Steckt in der Datei ein ganz anderes Lied, fällt das nicht auf.
+- Gemeint ist das Jahr der ersten Veröffentlichung. Ein anderes wird als „Originaljahr“ vorgeschlagen, das Jahr des Albums
+  bleibt.
+- **Stimmt so** verwirft einen Vorschlag. Die Ergebnisse stehen auch in der Spalte „Prüfung“ und gelten, bis der Ordner neu
+  eingelesen wird.
+- Je Lied dauert es einige Sekunden, bei überlastetem Dienst auch eine halbe Minute. **Abbrechen** behält, was schon
+  geprüft ist.
+
 ### Gut zu wissen
 
 - **Jahre bitte prüfen.** Sie stammen aus MusicBrainz, einer von Freiwilligen gepflegten Datenbank. Übernommen
@@ -188,7 +211,7 @@ Alles lässt sich dort auch von Hand ändern. In die Datei kommt es wie immer er
   früheren Dateien.
 - Ins Internet geht das Programm nur für die Suche. Gesendet werden die Suchwörter, zum Beispiel Künstler und
   Titel, an [MusicBrainz](https://musicbrainz.org); Titelbilder kommen vom
-  [Cover Art Archive](https://coverartarchive.org). „Zum Lied nachschlagen“ fragt außerdem
+  [Cover Art Archive](https://coverartarchive.org). „Zum Lied nachschlagen“ und „Angaben prüfen“ fragen außerdem
   [Wikipedia](https://www.wikipedia.org). Google, Discogs und YouTube erfahren die Suchwörter erst, wenn man dort auf den
   jeweiligen Knopf drückt. Musikdateien werden nie übertragen.
 - Ist die Paketquelle eingetragen, fragt das System wie bei allen anderen Quellen regelmäßig bei GitHub nach neuen

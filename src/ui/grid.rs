@@ -45,6 +45,7 @@ enum Act {
     SkipAll(u8),
     Editor(usize),
     LookUp(usize),
+    Check,
     Properties(usize),
     Open(usize, bool),
     Case(Case),
@@ -195,6 +196,7 @@ impl App {
             Act::SkipAll(how) => self.skip_all(how),
             Act::Editor(r) => self.open_editor(r, 0),
             Act::LookUp(r) => self.look_up(ctx, r),
+            Act::Check => self.open_check(&self.chosen()),
             Act::Properties(r) => self.dialog = Some(Dialog::Properties(r)),
             Act::Open(r, folder) => {
                 let p = self.rows[r].data.path.clone();
@@ -205,9 +207,9 @@ impl App {
             Act::Fill => self.fill_selection(),
             Act::Revert => {
                 for i in self.chosen() {
-                    let skip = self.rows[i].skip;
+                    let (skip, check) = (self.rows[i].skip, self.rows[i].check.take());
                     self.rows[i] = Row::new(self.rows[i].data.clone());
-                    self.rows[i].skip = skip;
+                    (self.rows[i].skip, self.rows[i].check) = (skip, check);
                 }
                 self.number_rows();
             }
@@ -303,6 +305,7 @@ fn cell(ui: &mut Ui, app: &App, row: &Row, c: &Column, blue: bool, i: usize, act
         match (c, &row.result) {
             (Column::Result, Some(Err(_))) => colors::bad(),
             (Column::Result, Some(Ok(_))) => colors::good(),
+            (Column::Check, _) => row.check_state().map_or(colors::text(), super::check::state_color),
             _ => colors::text(),
         }
     };
@@ -335,6 +338,7 @@ fn context(ui: &mut Ui, i: usize, n: usize, c: &Column, acts: &mut Vec<Act>) {
     ui.separator();
     item(ui, tr("Alle Tags bearbeiten …  (Strg+G)", "Full tag edit …  (Ctrl+G)"), Act::Editor(i));
     item(ui, tr("Zum Lied nachschlagen …  (Strg+L)", "Look up the song …  (Ctrl+L)"), Act::LookUp(i));
+    item(ui, tr("Angaben prüfen …", "Check details …"), Act::Check);
     item(ui, tr("Eigenschaften …  (Strg+P)", "Properties …  (Ctrl+P)"), Act::Properties(i));
     if matches!(c, Column::Field(_) | Column::Name | Column::NewName) {
         item(ui, tr("Zelle bearbeiten  (F2)", "Edit cell  (F2)"), Act::Edit(i, n));

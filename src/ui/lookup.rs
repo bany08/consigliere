@@ -107,7 +107,7 @@ impl App {
     }
 
     /// Opens a page in the browser of this computer.
-    fn browse(&mut self, url: &str) {
+    pub(super) fn browse(&mut self, url: &str) {
         if let Err(e) = open::that_detached(url) {
             self.status = format!("{}: {e}", tr("Lässt sich nicht öffnen", "Cannot be opened"));
         }

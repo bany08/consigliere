@@ -2,8 +2,10 @@
 //! Articles about songs come from Wikipedia.
 //! Only the words of a search are sent: artist and album, or artist and title.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -65,10 +67,38 @@ fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).user_agent(AGENT).build().into()
 }
 
-/// A busy server answers 503, or 429 if it was asked too often. Then the question is repeated up to five times,
-/// each time after twice the pause (it asks for at least one second).
+thread_local! {
+    /// Set by the person to stop the work of this thread.
+    static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// From now on questions asked in this thread end early if `stop` is set.
+pub fn stop_with(stop: Arc<AtomicBool>) {
+    STOP.set(Some(stop));
+}
+
+/// Waits; `false` means the person does not want the answer any more.
+fn pause(time: Duration) -> bool {
+    let end = Instant::now() + time;
+    loop {
+        if STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Ordering::Relaxed))) {
+            return false;
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
+/// How long to wait before each new try, in seconds. A busy server refuses at random, often four of five
+/// questions, and asks for one second of patience; so many tries help more than long pauses.
+const PAUSES: [u64; 20] = [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5];
+
+/// A busy server answers 503, or 429 if it was asked too often. Then the question is repeated.
 fn get(url: &str, query: &[(&str, &str)]) -> Result<Value> {
-    let mut pause = 1;
+    let mut pauses = PAUSES.into_iter();
     loop {
         wait_turn();
         let mut request = agent().get(url).config().http_status_as_error(false).build().header("Accept", "application/json");
@@ -90,11 +120,10 @@ fn get(url: &str, query: &[(&str, &str)]) -> Result<Value> {
             429 | 503 => tr("Der Dienst ist gerade überlastet. Bitte später noch einmal versuchen.", "The service is busy. Please try again later.").to_string(),
             _ => return Err(format!("{}: {status}", tr("Der Dienst meldet einen Fehler", "The service reports an error"))),
         };
-        if pause > 16 {
-            return Err(problem);
+        let Some(wait) = pauses.next() else { return Err(problem) };
+        if !pause(Duration::from_secs(asked.unwrap_or(0).clamp(wait, 30))) {
+            return Err(tr("Abgebrochen", "Cancelled").into());
         }
-        std::thread::sleep(Duration::from_secs(asked.unwrap_or(0).clamp(pause, 30)));
-        pause *= 2;
     }
 }
 
@@ -172,6 +201,8 @@ pub struct Appearance {
     /// Number on the record and how many there are.
     pub track: Option<(u64, u64)>,
     pub disc: u64,
+    /// Address with the details.
+    pub page: String,
 }
 
 impl Appearance {
@@ -207,6 +238,36 @@ pub struct Records {
     pub partial: bool,
 }
 
+/// Like `appearances`, but with as few questions as possible: if `now` is right, one is enough.
+pub fn history(artist: &str, title: &str, now: Option<u32>, go_on: impl Fn() -> bool) -> Result<Records> {
+    let (main, plain) = (main_artist(artist), plain_title(title));
+    let mut hint = None;
+    if let (Some(now), false, false) = (now, letters(&main).is_empty(), letters(&plain).is_empty()) {
+        let query = format!("{} AND firstreleasedate:[1880 TO {now}]", song_query(&main, &plain));
+        let v = get(&format!("{SERVER}/recording/"), &[("query", &query), ("limit", "25"), ("fmt", "json")])?;
+        let r = all_until(&v, &main, &plain);
+        if r.first.is_some() && !r.partial {
+            return Ok(r);
+        }
+        hint = r.first;
+    }
+    appearances(artist, title, hint.as_slice(), go_on)
+}
+
+/// Everything in an answer; partial if the server knows more than it sent.
+fn all_until(v: &Value, artist: &str, title: &str) -> Records {
+    let (mut found, mut seen) = (HashMap::new(), Years::new());
+    collect_appearances(v, artist, title, &mut found);
+    collect_years(v, artist, title, &mut seen);
+    let mut list: Vec<Appearance> = found.into_values().collect();
+    by_age(&mut list);
+    Records { list, first: earliest(&seen), partial: v["count"].as_u64().is_none_or(|n| n > 25) }
+}
+
+fn by_age(list: &mut [Appearance]) {
+    list.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.title.cmp(&b.title)));
+}
+
 /// Collects what a song was released on. `hints` are years in which it may have come out, the best first.
 pub fn appearances(artist: &str, title: &str, hints: &[u32], go_on: impl Fn() -> bool) -> Result<Records> {
     let (artist, title) = (main_artist(artist), plain_title(title));
@@ -216,7 +277,7 @@ pub fn appearances(artist: &str, title: &str, hints: &[u32], go_on: impl Fn() ->
         return Err(e.clone());
     }
     let mut list: Vec<Appearance> = found.into_values().collect();
-    list.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.title.cmp(&b.title)));
+    by_age(&mut list);
     Ok(Records { list, partial: first.is_err(), first: first.unwrap_or_default() })
 }
 
@@ -267,7 +328,9 @@ fn collect_appearances(v: &Value, artist: &str, title: &str, found: &mut HashMap
             let group = &r["release-group"];
             let medium = &list(&r["media"]).first().unwrap_or(&Value::Null);
             let by = if r["artist-credit"].is_array() { &r["artist-credit"] } else { &song["artist-credit"] };
+            let (what, id) = [("release-group", &group["id"]), ("release", &r["id"])].into_iter().map(|(w, i)| (w, s(i))).find(|(_, i)| !i.is_empty()).unwrap_or_default();
             let new = Appearance {
+                page: format!("https://musicbrainz.org/{what}/{id}"),
                 title: s(&r["title"]),
                 artist: credit(by),
                 date,
@@ -276,7 +339,6 @@ fn collect_appearances(v: &Value, artist: &str, title: &str, found: &mut HashMap
                 track: medium["track-offset"].as_u64().zip(medium["track-count"].as_u64()).map(|(n, all)| (n + 1, all)),
                 disc: medium["position"].as_u64().unwrap_or(1),
             };
-            let id = [&group["id"], &r["id"]].into_iter().map(s).find(|i| !i.is_empty()).unwrap_or_default();
             match found.get(&id) {
                 Some(old) if old.date <= new.date => {}
                 _ => {
@@ -285,6 +347,65 @@ fn collect_appearances(v: &Value, artist: &str, title: &str, found: &mut HashMap
             }
         }
     }
+}
+
+/// Artist and title of a known song that are written almost like these.
+pub fn similar(artist: &str, title: &str) -> Result<Option<(String, String)>> {
+    let (artist, title) = (main_artist(artist), plain_title(title));
+    let (a, t) = (loose_words(&artist), loose_words(&title));
+    if a.is_empty() || t.is_empty() {
+        return Ok(None);
+    }
+    let query = format!("recording:({t}) AND artist:({a}) AND status:official AND firstreleasedate:[1880 TO 2100]");
+    let v = get(&format!("{SERVER}/recording/"), &[("query", &query), ("limit", "25"), ("fmt", "json")])?;
+    Ok(nearest(&v, &artist, &title))
+}
+
+/// All words must occur, each with a few wrong letters. Short words are left out, almost anything is like them.
+fn loose_words(s: &str) -> String {
+    let s = s.replace(['\'', '’', '`'], "");
+    let words: Vec<&str> = s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let long = words.iter().any(|w| w.chars().count() > 2);
+    words.iter().filter(|w| !long || w.chars().count() > 2).map(|w| format!("+{w}~")).collect::<Vec<_>>().join(" ")
+}
+
+/// The song with the most similar names, unless they are too different.
+fn nearest(v: &Value, artist: &str, title: &str) -> Option<(String, String)> {
+    const ENOUGH: f32 = 0.7;
+    let mut best: Option<(f32, (String, String))> = None;
+    for r in list(&v["recordings"]) {
+        let name = plain_title(&s(&r["title"]));
+        let same_title = likeness(&name, title);
+        let credits = list(&r["artist-credit"]);
+        for by in std::iter::once(credit(&r["artist-credit"])).chain(credits.iter().map(|a| s(&a["name"]))) {
+            let same_artist = likeness(&by, artist);
+            let all = same_artist + same_title;
+            if same_artist.min(same_title) >= ENOUGH && best.as_ref().is_none_or(|b| b.0 < all) {
+                best = Some((all, (by, name.clone())));
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// 1 for the same letters, 0 for nothing in common.
+fn likeness(a: &str, b: &str) -> f32 {
+    let [a, b] = [a, b].map(|x| letters(&unaccented(x)).chars().collect::<Vec<char>>());
+    let longest = a.len().max(b.len());
+    if longest == 0 {
+        return 0.0;
+    }
+    // Number of letters to change, add or remove, computed line by line.
+    let mut line: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut corner = line[0];
+        line[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let new = (corner + usize::from(x != y)).min(line[j] + 1).min(line[j + 1] + 1);
+            corner = std::mem::replace(&mut line[j + 1], new);
+        }
+    }
+    1.0 - line[b.len()] as f32 / longest as f32
 }
 
 /// An article about a song.
@@ -434,7 +555,7 @@ fn artist_genre(v: &Value, artist: &str) -> Option<&'static str> {
 }
 
 /// Letters and digits only, so that spelling and punctuation matter less.
-fn letters(s: &str) -> String {
+pub fn letters(s: &str) -> String {
     let s = s.to_lowercase().replace('&', "and");
     let s = s.strip_prefix("the ").or_else(|| s.strip_suffix(", the")).unwrap_or(&s);
     s.chars().filter(|c| c.is_alphanumeric()).collect()
@@ -442,7 +563,7 @@ fn letters(s: &str) -> String {
 
 /// The title without additions that do not make it another recording, such as "(Remastered 2009)".
 /// "(Live)" and "(Remix)" stay, because those are different recordings.
-fn plain_title(title: &str) -> String {
+pub fn plain_title(title: &str) -> String {
     const NOISE: &str = r"remaster(?:ed)?|mono|stereo|radio edit|single edit|(?:album|single|original|radio|\d+[^)\]]*) version|feat\.?|ft\.?|featuring|soundtrack|from the|from \W|aus dem|bonus track|explicit";
     static EXTRA: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\s*(?:[(\[][^)\]]*\b(?:{NOISE})[^)\]]*[)\]]|\s-\s[^-]*\bremaster(?:ed)?\b.*$)")).expect("fixed pattern"));
     let short = EXTRA.replace_all(title, "").trim().to_string();
@@ -484,7 +605,7 @@ fn unaccented(s: &str) -> String {
 }
 
 /// The artist without guests: "A feat. B" gives A.
-fn main_artist(artist: &str) -> String {
+pub fn main_artist(artist: &str) -> String {
     static GUEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)[\s(\[]+(?:feat\.?|ft\.?|featuring)\s.*$|;.*$").expect("fixed pattern"));
     GUEST.replace(artist, "").trim().to_string()
 }
@@ -710,6 +831,11 @@ mod tests {
             on("e", "Lied", "1982-05", "Single", &[], "Band"),
             no_status,
         ]}]});
+        let mut whole = v.clone();
+        whole["count"] = json!(25);
+        let r = all_until(&whole, "Band", "Lied");
+        assert_eq!((r.first, r.partial, r.list[0].kind()), (Some(1981), false, "Single".to_string()));
+        assert!(all_until(&v, "Band", "Lied").partial);
         let mut found = HashMap::new();
         collect_appearances(&v, "Band", "Lied", &mut found);
         let mut list: Vec<_> = found.into_values().map(|a| (a.date.clone(), a.title.clone(), a.kind(), a.is_album(), a.track)).collect();
@@ -719,6 +845,30 @@ mod tests {
             row("1982-05", "Lied", "Single", false), row("1982-06-08", "Platte", "Album", true),
             row("1983", "In der Halle", "Album, Live", false), row("2004", "Hits der 80er", "Sampler", false),
         ]);
+    }
+
+    #[test]
+    fn waiting_ends_when_the_person_cancels() {
+        assert!(pause(Duration::from_millis(1)));
+        let stop = Arc::new(AtomicBool::new(false));
+        stop_with(stop.clone());
+        assert!(pause(Duration::from_millis(1)));
+        stop.store(true, Ordering::Relaxed);
+        let begin = Instant::now();
+        assert!(!pause(Duration::from_secs(20)));
+        assert!(begin.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn misspelt_names_are_recognised() {
+        assert_eq!((likeness("Qeen", "Queen"), likeness("Beyoncé", "beyonce"), likeness("", "")), (0.8, 1.0, 0.0));
+        assert!(likeness("Help", "Hello") < 0.7);
+        assert_eq!(loose_words("Don't Stop (of) Me"), "+Dont~ +Stop~");
+        assert_eq!(loose_words("U2"), "+U2~");
+        let song = |t: &str, by: &str| json!({"title": t, "artist-credit": [{"name": by, "joinphrase": " & "}, {"name": "Gast"}]});
+        let v = json!({"recordings": [song("Leid", "Bond"), song("Lied der Lieder (Remastered 2009)", "Band"), song("Anderes", "Bande")]});
+        assert_eq!(nearest(&v, "Bande", "Lied der Leider"), Some(("Band".into(), "Lied der Lieder".into())));
+        assert_eq!(nearest(&v, "Niemand", "Lied der Lieder"), None);
     }
 
     #[test]

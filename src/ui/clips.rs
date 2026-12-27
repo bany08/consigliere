@@ -69,6 +69,7 @@ impl App {
                     if ui.add_enabled(ready, button).on_disabled_hover_text(hint).clicked() {
                         self.make_clips(&ctx);
                     }
+                    self.update_button(ui);
                     ui.separator();
                     if ui.button(tr("Alle ankreuzen", "Check all")).clicked() {
                         self.mark_clips(true);
@@ -84,6 +85,11 @@ impl App {
                     let button = egui::Button::new(tr("🌐 Jahre und Genres suchen", "🌐 Find years and genres"));
                     if ui.add_enabled(!chosen.is_empty(), button).on_hover_text(hint).on_disabled_hover_text(tr("Erst Lieder ankreuzen", "First check some songs")).clicked() {
                         self.find_details(&ctx);
+                    }
+                    let hint = tr("Können Künstler, Titel und Jahr der angekreuzten Lieder stimmen?", "Can artist, title and year of the checked songs be right?");
+                    let button = egui::Button::new(tr("Angaben prüfen …", "Check details …"));
+                    if ui.add_enabled(!chosen.is_empty(), button).on_hover_text(hint).on_disabled_hover_text(tr("Erst Lieder ankreuzen", "First check some songs")).clicked() {
+                        self.open_check(&chosen);
                     }
                     let hint = tr("Füllt leere Film-Felder aus Alben wie „Name (Original Soundtrack)“", "Fills empty film fields from albums such as \"Name (Original Soundtrack)\"");
                     if ui.button(tr("Filme am Album erkennen", "Recognise films by album")).on_hover_text(hint).clicked() {

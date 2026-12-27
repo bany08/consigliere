@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 
+use crate::check::Check;
 use crate::fields;
 use crate::files::{self, Plan};
 use crate::filter::{Filter, Rule};
@@ -70,11 +71,13 @@ pub struct Row {
     pub skip: bool,
     pub counter: String,
     pub result: Option<Result<String, String>>,
+    /// What the services say about artist, title and year.
+    pub check: Option<Check>,
 }
 
 impl Row {
     pub fn new(data: FileData) -> Self {
-        Row { values: data.values.clone(), user: data.user.clone(), pics: None, name: None, skip: false, counter: String::new(), result: None, picked: Vec::new(), data }
+        Row { values: data.values.clone(), user: data.user.clone(), pics: None, name: None, skip: false, counter: String::new(), result: None, picked: Vec::new(), check: None, data }
     }
 
     pub fn tags_changed(&self) -> bool {
@@ -269,6 +272,15 @@ pub enum Msg {
     /// What a song was released on.
     Records(PathBuf, Result<online::Records, String>),
     Article(PathBuf, Result<Option<online::Article>, String>),
+    Checked(PathBuf, Box<Check>),
+}
+
+/// The window with the verdicts on some songs.
+#[derive(Default)]
+pub struct CheckView {
+    pub paths: Vec<PathBuf>,
+    /// Hides the songs that are fine.
+    pub only_open: bool,
 }
 
 /// The window that shows what is known about one song.
@@ -282,6 +294,8 @@ pub struct Lookup {
     pub article: Option<Result<Option<online::Article>, String>>,
     /// Own facts for the quiz while they are typed; an empty one is not in the row yet.
     pub facts: Vec<quiz::Fact>,
+    /// The window to return to.
+    pub back: Option<CheckView>,
 }
 
 #[derive(Clone)]
@@ -319,12 +333,13 @@ pub struct Job {
     pub total: usize,
 }
 
-fn start(ctx: &egui::Context, title: &'static str, work: impl FnOnce(Worker) + Send + 'static) -> Job {
+pub fn start(ctx: &egui::Context, title: &'static str, work: impl FnOnce(Worker) + Send + 'static) -> Job {
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let w = Worker { tx, cancel: cancel.clone(), ctx: ctx.clone() };
     std::thread::spawn(move || {
         let ctx = w.ctx.clone();
+        online::stop_with(w.cancel.clone());
         work(w);
         ctx.request_repaint();
     });
@@ -614,6 +629,7 @@ pub enum Dialog {
     Confirm { text: String, yes: Confirmed },
     Properties(usize),
     Lookup(Box<Lookup>),
+    Check(CheckView),
 }
 
 #[derive(Clone, PartialEq)]
@@ -1243,6 +1259,7 @@ impl App {
         let d = &row.data;
         match c {
             Column::Skip | Column::Vbr => String::new(),
+            Column::Check => row.check_state().map_or("", |s| s.name()).into(),
             Column::Name => d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             Column::NewName => new_name(row, &self.s),
             Column::Result => match &row.result {
@@ -1677,7 +1694,7 @@ impl App {
         let (artist, title) = (r.values[fields::ARTIST].clone(), r.values[fields::TITLE].clone());
         let (path, known) = (r.data.path.clone(), r.year().parse::<u32>().ok());
         let words = online::words(&artist, &title);
-        let mut l = Lookup { path: path.clone(), words, records: None, article: None, facts: quiz::facts(&r.user) };
+        let mut l = Lookup { path: path.clone(), words, records: None, article: None, facts: quiz::facts(&r.user), back: None };
         if let Some(old) = self.net.take() {
             old.cancel.store(true, Ordering::Relaxed);
         }
@@ -2034,6 +2051,7 @@ impl App {
                 };
                 let found = match (year, genre) {
                     (Ok(y), Ok(_)) => y,
+                    _ if w.cancelled() => break,
                     (year, genre) => {
                         // What did arrive is still used.
                         if let Ok(Some(y)) = year {
@@ -2314,9 +2332,9 @@ impl App {
                         if self.s.library_follow {
                             self.lib.follow(&old, &data);
                         }
-                        let skip = row.skip;
+                        let (skip, check) = (row.skip, row.check.take());
                         *row = Row::new(*data);
-                        row.skip = skip;
+                        (row.skip, row.check) = (skip, check);
                         row.result = Some(Ok("OK".into()));
                     }
                     Err(e) => {
@@ -2329,6 +2347,9 @@ impl App {
                 }
                 if let Some((from, to)) = &moved {
                     self.clip_moved(from, to);
+                    if let Some(Dialog::Check(v)) = &mut self.dialog {
+                        v.paths.iter_mut().filter(|p| *p == from).for_each(|p| p.clone_from(to));
+                    }
                 }
                 self.renamed_now.extend(moved);
                 self.quick = None;
@@ -2450,6 +2471,11 @@ impl App {
             Msg::Article(p, r) => {
                 if let Some(Dialog::Lookup(l)) = self.dialog.as_mut().filter(|d| matches!(d, Dialog::Lookup(l) if l.path == p)) {
                     l.article = Some(r);
+                }
+            }
+            Msg::Checked(p, c) => {
+                if let Some(row) = self.rows.iter_mut().find(|r| r.data.path == p) {
+                    row.check = Some(*c);
                 }
             }
             Msg::Cover(id, c) => match c {
@@ -2885,6 +2911,24 @@ mod tests {
     }
 
     #[test]
+    fn proposals_reach_the_file_only_with_update() {
+        let (dir, _) = crate::tags::tests::samples("checked");
+        let (ctx, mut a) = app_in(&dir);
+        let path = a.rows[0].data.path.clone();
+        (a.rows[0].values[fields::ARTIST], a.rows[0].values[fields::TITLE]) = ("Alt".into(), "Lied".into());
+        let finding = crate::check::Finding { known: true, proposals: [Some("Vorschlag".into()), None, Some("1951".into())], sources: Vec::new() };
+        a.rows[0].check = Some(Check { asked: a.rows[0].check_values(), answer: Ok(finding), kept: None });
+        (0..3).for_each(|f| a.rows[0].take_proposal(f));
+        assert_ne!(tags::read(&path).unwrap().values[fields::ARTIST], "Vorschlag");
+        a.save(&ctx, What::Tags);
+        wait(&mut a);
+        let now = Row::new(tags::read(&path).unwrap());
+        assert_eq!((now.values[fields::ARTIST].as_str(), now.year()), ("Vorschlag", "1951"));
+        assert_eq!((a.rows[0].check_state(), a.unsaved()), (Some(crate::check::State::Fits), 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn every_area_can_be_drawn() {
         use eframe::App as _;
         let (dir, _) = crate::tags::tests::samples("drawn");
@@ -2911,6 +2955,10 @@ mod tests {
             draw(&mut a);
         }
         a.rows[0].values[fields::TITLE] = "neu".into();
+        let finding = crate::check::Finding { known: true, proposals: [Some("x".into()), None, Some("1982".into())], sources: vec![("a".into(), "u".into())] };
+        for (i, answer) in [Ok(finding), Err("weg".to_string()), Ok(Default::default())].into_iter().enumerate() {
+            a.rows[i].check = Some(Check { asked: a.rows[i].check_values(), answer, kept: None });
+        }
         for tab in 0..7 {
             a.open_editor(0, tab);
             draw(&mut a);
@@ -2932,7 +2980,9 @@ mod tests {
                 records: Some(Ok(online::Records { list: vec![online::Appearance { title: "A".into(), date: "1982".into(), ..Default::default() }], first: Some(1982), partial: true })),
                 article: Some(Ok(Some(online::Article { title: "A".into(), text: "== B ==\nC".into(), url: "u".into() }))),
                 facts: vec![quiz::Fact { text: "D".into(), source: "falsch".into() }],
+                back: None,
             })),
+            Dialog::Check(CheckView { paths: a.rows.iter().map(|r| r.data.path.clone()).collect(), only_open: true }),
         ] {
             a.dialog = Some(d);
             draw(&mut a);

@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod check;
 mod clip;
 mod convert;
 mod cover;
@@ -90,6 +91,11 @@ impl Shot {
             "pictures" => a.open_editor(0, 4),
             "compare" => a.open_editor(0, 6),
             "lookup" => a.look_up(ctx, 0),
+            "check" => {
+                a.open_check(&a.active());
+                let paths: Vec<PathBuf> = a.rows.iter().map(|r| r.data.path.clone()).collect();
+                a.check_songs(ctx, &paths);
+            }
             "options" => a.dialog = Some(Dialog::Options(0)),
             "tags" => a.dialog = Some(Dialog::Options(3)),
             "columns" => a.dialog = Some(Dialog::Columns),
@@ -116,7 +122,7 @@ impl eframe::App for Shot {
         // Without this an unfocused window would stop drawing.
         ctx.request_repaint();
         // Answers from the internet take longer than the frames do, but not forever.
-        let waiting = matches!(self.app.dialog, Some(app::Dialog::Lookup(_))) && self.app.net.is_some() && ctx.input(|i| i.time) < 45.0;
+        let waiting = (matches!(self.app.dialog, Some(app::Dialog::Lookup(_))) && self.app.net.is_some() || matches!(self.app.dialog, Some(app::Dialog::Check(_))) && self.app.busy()) && ctx.input(|i| i.time) < if self.app.busy() { 100.0 } else { 45.0 };
         if !(waiting && self.frame + 1 == FRAMES) {
             self.frame += 1;
         }

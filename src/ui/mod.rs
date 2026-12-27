@@ -1,5 +1,6 @@
 //! Drawing the window. Each file here covers one area of it.
 
+mod check;
 mod clips;
 pub mod colors;
 mod dialogs;
@@ -299,19 +300,7 @@ impl App {
                 if ui.button(tr("★ Übernehmen", "★ Apply")).on_hover_text(tr("Vorlage auf die Liste anwenden (F5)", "Apply template to the list (F5)")).clicked() {
                     self.apply_template();
                 }
-                let n = self.unsaved();
-                let label = if n > 0 { format!("💾 {} ({n})", tr("Aktualisieren", "Update")) } else { format!("💾 {}", tr("Aktualisieren", "Update")) };
-                if ui.button(label).on_hover_text(tr("Änderungen in die Dateien schreiben (F8)", "Write changes to the files (F8)")).clicked() {
-                    self.update(&ctx, What::Both);
-                }
-                ui.menu_button("⏷", |ui| {
-                    if ui.button(tr("Nur Tags schreiben", "Tags only")).clicked() {
-                        self.update(&ctx, What::Tags);
-                    }
-                    if ui.button(tr("Nur umbenennen", "Rename only")).clicked() {
-                        self.update(&ctx, What::Names);
-                    }
-                });
+                self.update_button(ui);
                 let hint = tr("Die letzte Änderung an den Dateien zurücknehmen (Strg+Z)", "Take back the latest change to the files (Ctrl+Z)");
                 if ui.add_enabled(!self.undo.is_empty(), egui::Button::new(tr("⟲ Rückgängig", "⟲ Undo"))).on_hover_text(hint).clicked() {
                     self.undo_last(&ctx);
@@ -322,6 +311,23 @@ impl App {
                     self.open_online();
                 }
             });
+        });
+    }
+
+    fn update_button(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let n = self.unsaved();
+        let label = if n > 0 { format!("💾 {} ({n})", tr("Aktualisieren", "Update")) } else { format!("💾 {}", tr("Aktualisieren", "Update")) };
+        if ui.button(label).on_hover_text(tr("Änderungen in die Dateien schreiben (F8)", "Write changes to the files (F8)")).clicked() {
+            self.update(&ctx, What::Both);
+        }
+        ui.menu_button("⏷", |ui| {
+            if ui.button(tr("Nur Tags schreiben", "Tags only")).clicked() {
+                self.update(&ctx, What::Tags);
+            }
+            if ui.button(tr("Nur umbenennen", "Rename only")).clicked() {
+                self.update(&ctx, What::Names);
+            }
         });
     }
 
@@ -348,6 +354,10 @@ impl App {
                     }
                 }
             });
+            if ui.button(tr("Angaben prüfen …", "Check details …")).on_hover_text(tr("Können Künstler, Titel und Jahr stimmen?", "Can artist, title and year be right?")).clicked() {
+                let rows = if self.selected.len() > 1 { self.chosen() } else { self.active() };
+                self.open_check(&rows);
+            }
             ui.separator();
             ui.menu_button(tr("ID3 abgleichen", "Synchronise ID3"), |ui| {
                 for (name, direction, only_empty, remove) in [
@@ -439,7 +449,13 @@ impl App {
         if !ctx.egui_wants_keyboard_input() && hit(Modifiers::COMMAND, Key::Z) {
             self.undo_last(ctx);
         }
-        if self.page != Page::Edit || self.busy() {
+        if self.busy() {
+            return;
+        }
+        if matches!(self.page, Page::Edit | Page::Clips) && hit(Modifiers::NONE, Key::F8) {
+            self.update(ctx, What::Both);
+        }
+        if self.page != Page::Edit {
             return;
         }
         if hit(Modifiers::NONE, Key::F5) {
@@ -450,9 +466,6 @@ impl App {
         }
         if hit(Modifiers::NONE, Key::F7) {
             self.guarded(ctx, Confirmed::Scan);
-        }
-        if hit(Modifiers::NONE, Key::F8) {
-            self.update(ctx, What::Both);
         }
         if ctx.egui_wants_keyboard_input() || self.rows.is_empty() {
             return;

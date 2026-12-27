@@ -28,6 +28,8 @@ pub enum Column {
     Size,
     TagSize,
     Tags,
+    /// Verdict on artist, title and year.
+    Check,
 }
 
 impl Column {
@@ -48,6 +50,7 @@ impl Column {
             Column::Size => tr("Dateigröße", "File size"),
             Column::TagSize => tr("Tag-Größe", "Tag size"),
             Column::Tags => "Tags",
+            Column::Check => tr("Prüfung", "Check"),
         }
     }
 
@@ -73,6 +76,7 @@ impl Column {
         v.extend(order.map(Column::Field));
         v.extend((0..fields::count()).filter(|i| !order.contains(i)).map(Column::Field));
         v.extend(Self::technical());
+        v.push(Column::Check);
         v
     }
 
