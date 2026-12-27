@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Consigliere
+GenericName=Music File Manager
+GenericName[de]=Musikverwaltung
+Comment=Edit tags, rename and sort music files, make excerpts
+Comment[de]=Tags bearbeiten, Musikdateien umbenennen und ordnen, Ausschnitte erstellen
+Exec=consigliere
+Icon=consigliere
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=music;tags;id3;mp3;flac;
+Keywords[de]=Musik;Tags;ID3;MP3;FLAC;Lieder;Cover;
+StartupNotify=false
+StartupWMClass=consigliere

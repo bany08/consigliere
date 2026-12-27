@@ -49,8 +49,12 @@ Einstellen lässt sich das unter **Datei → Einstellungen → Tags**.
 ## Installieren
 
 Fertige Pakete für Linux, Windows und macOS stehen unter
-[Releases](https://github.com/bany08/consigliere/releases): herunterladen, entpacken, starten. Das Programm ist nicht
-signiert, deshalb warnen Windows und macOS beim ersten Start; was dann zu tun ist, steht beim Download.
+[Releases](https://github.com/bany08/consigliere/releases). Für Linux Mint und Ubuntu gibt es ein Installationspaket
+(`.deb`): herunterladen, doppelt anklicken, installieren, danach steht Consigliere im Menü. Eine neuere Fassung wird
+genauso darüber installiert; entfernen lässt es sich wie jedes andere Programm.
+
+Die übrigen Pakete werden entpackt und direkt gestartet. Das Programm ist nicht signiert, deshalb
+warnen Windows und macOS beim ersten Start; was dann zu tun ist, steht beim Download.
 
 ### Hilfsprogramme
 

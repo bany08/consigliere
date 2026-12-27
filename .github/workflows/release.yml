@@ -74,6 +74,8 @@ jobs:
             Linux)
               cp "$built/consigliere" pack/Consigliere/
               tar -C pack -czf "$FILE" Consigliere
+              tools/deb.sh "$built/consigliere" pack/Consigliere/Lizenzen-Bibliotheken.txt Consigliere-Mint-Ubuntu.deb
+              gh release upload "$TAG" Consigliere-Mint-Ubuntu.deb --clobber
               ;;
             Windows)
               cp "$built/consigliere.exe" pack/Consigliere/Consigliere.exe

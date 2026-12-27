@@ -6,9 +6,11 @@ gebaut und sind noch nicht ausprobiert. Am besten zuerst mit Kopien der Musikdat
 | Windows (64 Bit) | `Consigliere-Windows.zip` |
 | macOS ab 11, Apple-Chip | `Consigliere-macOS-Apple.zip` |
 | macOS ab 11, Intel | `Consigliere-macOS-Intel.zip` |
-| Linux (64 Bit), etwa ab Ubuntu 24.04 | `Consigliere-Linux.tar.gz` |
+| Linux Mint ab 22, Ubuntu ab 24.04 | `Consigliere-Mint-Ubuntu.deb` |
+| Andere Linux-Systeme (64 Bit) | `Consigliere-Linux.tar.gz` |
 
-Datei entpacken und Consigliere starten.
+Das Paket für Mint und Ubuntu mit einem Doppelklick installieren; danach steht Consigliere im Menü unter
+„Multimedia“. Alle anderen Dateien entpacken und Consigliere starten.
 
 Das Programm ist nicht signiert, deshalb warnen Windows und macOS beim ersten Start:
 
