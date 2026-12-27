@@ -30,6 +30,7 @@ impl App {
             Dialog::Import { .. } => (tr("Tabelle einlesen", "Import table"), [560.0, 460.0]),
             Dialog::Lookup(_) => (tr("Zum Lied nachschlagen", "Look up the song"), [940.0, 620.0]),
             Dialog::Check(_) => (tr("Angaben prüfen", "Check details"), [1040.0, 600.0]),
+            Dialog::Claude(_) => (tr("Mit Claude verbinden", "Connect Claude"), [600.0, 470.0]),
             Dialog::Properties(_) => (tr("Eigenschaften", "Properties"), [480.0, 380.0]),
             Dialog::Confirm { .. } => (tr("Bitte bestätigen", "Please confirm"), [420.0, 130.0]),
         };
@@ -55,6 +56,7 @@ impl App {
                     Dialog::Import { head, rows, map } => self.import_view(ui, head, rows, map),
                     Dialog::Lookup(l) => self.lookup_view(ui, l),
                     Dialog::Check(v) => self.check_view(ui, v),
+                    Dialog::Claude(_) => super::check::connect(ui),
                     Dialog::Properties(row) => self.properties(ui, *row),
                     Dialog::Confirm { text, yes } => {
                         ui.add(egui::Label::new(text.as_str()).wrap());
@@ -77,6 +79,7 @@ impl App {
         match (&mut self.dialog, d) {
             (None, d) if keep && open => self.dialog = Some(d),
             (None, Dialog::Lookup(l)) => self.dialog = l.back.map(Dialog::Check),
+            (None, Dialog::Claude(back)) => self.dialog = back.map(Dialog::Check),
             // On to the next song.
             (Some(Dialog::Lookup(new)), Dialog::Lookup(old)) => new.back = old.back,
             _ => {}

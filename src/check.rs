@@ -58,6 +58,18 @@ impl State {
         }
     }
 
+    /// The word Claude is told.
+    pub fn key(self) -> &'static str {
+        match self {
+            State::Fits => "fits",
+            State::Doubt => "doubtful",
+            State::Unknown => "not found",
+            State::Failed => "no answer",
+            State::Changed => "changed since the check",
+            State::Incomplete => "incomplete",
+        }
+    }
+
     /// Asking (again) can bring something new.
     pub fn open(self) -> bool {
         matches!(self, State::Failed | State::Changed)
@@ -66,24 +78,22 @@ impl State {
 
 impl Check {
     pub fn state(&self, now: &Values) -> State {
-        if now[0].trim().is_empty() || now[1].trim().is_empty() {
-            return State::Incomplete;
-        }
+        let blank = now[0].trim().is_empty() || now[1].trim().is_empty();
+        let or_blank = |s| if blank { State::Incomplete } else { s };
         if self.kept.as_ref() == Some(now) {
-            return State::Fits;
+            return or_blank(State::Fits);
         }
         let Ok(f) = &self.answer else {
-            return if self.asked == *now { State::Failed } else { State::Changed };
+            return or_blank(if self.asked == *now { State::Failed } else { State::Changed });
         };
         let taken = |i: usize| f.proposals[i].as_ref() == Some(&now[i]);
         if (0..3).any(|i| now[i] != self.asked[i] && !taken(i)) {
-            State::Changed
+            or_blank(State::Changed)
         } else if (0..3).any(|i| f.proposals[i].is_some() && !taken(i)) {
+            // Also where a name is missing: the proposal may fill it.
             State::Doubt
-        } else if f.known {
-            State::Fits
         } else {
-            State::Unknown
+            or_blank(if f.known { State::Fits } else { State::Unknown })
         }
     }
 }
@@ -251,7 +261,7 @@ impl App {
     }
 
     /// Adds the column with the verdicts to the list, next to the result.
-    fn show_checks(&mut self) {
+    pub fn show_checks(&mut self) {
         if self.s.columns.contains(&Column::Check) {
             return;
         }

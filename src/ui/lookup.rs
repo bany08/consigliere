@@ -57,11 +57,25 @@ impl App {
             caption(&mut ui[0], tr("Erschienen auf (MusicBrainz), das Älteste zuerst", "Released on (MusicBrainz), oldest first"));
             records(&mut ui[0], l, height, free, &mut take);
             caption(&mut ui[1], tr("Über das Lied (Wikipedia)", "About the song (Wikipedia)"));
-            let below = if l.facts.is_empty() { 34.0 } else { (height * 0.5).min(40.0 + 100.0 * l.facts.len() as f32) };
+            let ideas = self.share.facts(&l.path);
+            let shown = l.facts.len() + ideas.len();
+            let below = if shown == 0 { 34.0 } else { (height * 0.5).min(40.0 + 100.0 * shown as f32) };
             article(&mut ui[1], l, height - below, &mut page);
             ui[1].add_space(4.0);
             ui[1].add_enabled_ui(free, |ui| {
-                if facts(ui, l, below) {
+                let mut decided = None;
+                let mut changed = facts(ui, l, below, &ideas, &mut decided);
+                match decided {
+                    Some(Decision::Browse(url)) => page = Some(url),
+                    Some(Decision::Take(n, f)) => {
+                        l.facts.push(f);
+                        changed = true;
+                        self.fact_decided(n);
+                    }
+                    Some(Decision::Drop(n)) => self.fact_decided(n),
+                    None => {}
+                }
+                if changed {
                     quiz::set_facts(&mut self.rows[i].user, &l.facts);
                     self.rows[i].result = None;
                 }
@@ -209,8 +223,35 @@ fn records(ui: &mut Ui, l: &Lookup, mut height: f32, free: bool, take: &mut Opti
         });
 }
 
-/// Own facts for the online quiz. Returns whether they changed.
-fn facts(ui: &mut Ui, l: &mut Lookup, height: f32) -> bool {
+/// What to do with a fact Claude proposes.
+enum Decision {
+    Take(usize, Fact),
+    Drop(usize),
+    Browse(String),
+}
+
+fn idea(ui: &mut Ui, n: usize, f: &Fact, decided: &mut Option<Decision>) {
+    egui::Frame::new().fill(colors::label()).inner_margin(5).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(egui::Label::new(RichText::new(tr("Vorschlag von Claude", "Proposal by Claude")).size(11.5).color(colors::changed())));
+        ui.add(egui::Label::new(&f.text).wrap());
+        ui.horizontal(|ui| {
+            if ui.button(tr("Übernehmen", "Take over")).clicked() {
+                *decided = Some(Decision::Take(n, f.clone()));
+            }
+            if ui.button(tr("Verwerfen", "Drop")).clicked() {
+                *decided = Some(Decision::Drop(n));
+            }
+            if ui.add(egui::Label::new(RichText::new(&f.source).color(colors::link()).size(11.5)).truncate().sense(egui::Sense::click())).on_hover_text(&f.source).clicked() {
+                *decided = Some(Decision::Browse(f.source.clone()));
+            }
+        });
+    });
+    ui.add_space(4.0);
+}
+
+/// Own facts for the online quiz and those Claude proposes. Returns whether the own ones changed.
+fn facts(ui: &mut Ui, l: &mut Lookup, height: f32, ideas: &[(usize, Fact)], decided: &mut Option<Decision>) -> bool {
     let link = match &l.article {
         Some(Ok(Some(a))) => a.url.clone(),
         _ => String::new(),
@@ -223,11 +264,14 @@ fn facts(ui: &mut Ui, l: &mut Lookup, height: f32) -> bool {
             l.facts.push(Fact { text: String::new(), source: link });
         }
     });
-    if l.facts.is_empty() {
+    if l.facts.is_empty() && ideas.is_empty() {
         return false;
     }
     let mut remove = None;
     egui::ScrollArea::vertical().id_salt("facts").auto_shrink(false).max_height(height - 30.0).show(ui, |ui| {
+        for (n, f) in ideas {
+            idea(ui, *n, f, decided);
+        }
         for (n, f) in l.facts.iter_mut().enumerate() {
             ui.push_id(n, |ui| {
                 let hint = tr("Info in eigenen Worten", "Fact in your own words");

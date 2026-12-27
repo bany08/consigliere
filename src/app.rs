@@ -10,6 +10,7 @@ use std::sync::Arc;
 use eframe::egui;
 
 use crate::check::Check;
+use crate::share::Share;
 use crate::fields;
 use crate::files::{self, Plan};
 use crate::filter::{Filter, Rule};
@@ -630,6 +631,8 @@ pub enum Dialog {
     Properties(usize),
     Lookup(Box<Lookup>),
     Check(CheckView),
+    /// How to connect Claude, and the window to return to.
+    Claude(Option<CheckView>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -693,6 +696,8 @@ pub struct App {
     pub clips_changed: bool,
     /// Why the saved ones could not be read; then they are not replaced either.
     clips_error: Option<String>,
+    /// Songs handed to Claude and its proposals.
+    pub share: Share,
     pub player: Option<clip::Player>,
     pub quitting: bool,
     pub remember: bool,
@@ -760,6 +765,7 @@ impl App {
             clips,
             clips_changed: false,
             clips_error,
+            share: Share::default(),
             player: None,
             quitting: false,
             remember,
@@ -767,6 +773,12 @@ impl App {
         };
         if let Some(e) = app.clips_error.clone() {
             app.note(format!("{}: {e}", tr("Gemerkte Zeiten der Ausschnitte nicht lesbar", "Saved times of the excerpts cannot be read")));
+        }
+        if remember {
+            match Share::load(Some(crate::share::folder())) {
+                Ok(s) => app.share = s,
+                Err(e) => app.note(format!("{}: {e}", tr("Austausch mit Claude nicht möglich", "Exchange with Claude is not possible"))),
+            }
         }
         if (given || app.s.auto_scan) && app.s.folder.is_dir() {
             app.scan(ctx);
@@ -2323,6 +2335,7 @@ impl App {
                 self.rows.extend(f.into_iter().map(Row::new));
                 self.know_clips(before);
                 self.number_rows();
+                self.show_ideas(0, None);
             }
             Msg::Updated(i, result, moved) => {
                 let Some(row) = self.rows.get_mut(i) else { return };
@@ -2347,6 +2360,7 @@ impl App {
                 }
                 if let Some((from, to)) = &moved {
                     self.clip_moved(from, to);
+                    self.song_moved(from, to);
                     if let Some(Dialog::Check(v)) = &mut self.dialog {
                         v.paths.iter_mut().filter(|p| *p == from).for_each(|p| p.clone_from(to));
                     }
@@ -2476,6 +2490,7 @@ impl App {
             Msg::Checked(p, c) => {
                 if let Some(row) = self.rows.iter_mut().find(|r| r.data.path == p) {
                     row.check = Some(*c);
+                    self.show_ideas(0, Some(&p));
                 }
             }
             Msg::Cover(id, c) => match c {
@@ -2537,7 +2552,7 @@ pub fn library_cell(f: &FileData, col: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -2605,7 +2620,7 @@ mod tests {
     }
 
     /// Application on a folder of its own, without the settings of this computer.
-    fn app_in(dir: &Path) -> (egui::Context, App) {
+    pub fn app_in(dir: &Path) -> (egui::Context, App) {
         let ctx = egui::Context::default();
         let mut a = App::new(&ctx, false, Some(dir.to_path_buf()));
         wait(&mut a);
@@ -2982,6 +2997,7 @@ mod tests {
                 facts: vec![quiz::Fact { text: "D".into(), source: "falsch".into() }],
                 back: None,
             })),
+            Dialog::Claude(None),
             Dialog::Check(CheckView { paths: a.rows.iter().map(|r| r.data.path.clone()).collect(), only_open: true }),
         ] {
             a.dialog = Some(d);

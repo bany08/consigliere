@@ -58,6 +58,9 @@ impl App {
         let total = list.len();
         let proposed: Vec<usize> = list.iter().copied().filter(|i| states[i] == Some(State::Doubt)).collect();
 
+        if v.only_open {
+            list.retain(|i| states[i] != Some(State::Fits));
+        }
         let hint = tr(
             "Vergleicht Künstler, Titel und das Jahr der ersten Veröffentlichung mit MusicBrainz, bei Zweifeln auch mit Wikipedia. Gesendet werden nur Künstler und Titel. Je Lied dauert es einige Sekunden, bei überlastetem Dienst auch eine halbe Minute.",
             "Compares artist, title and the year of the first release with MusicBrainz, and with Wikipedia in case of doubt. Only artist and title are sent. Each song takes a few seconds, up to half a minute if the service is busy.",
@@ -84,6 +87,31 @@ impl App {
                 }
             }
         });
+        let mut connect = false;
+        ui.horizontal(|ui| {
+            let hint = tr(
+                "Claude darf dann diese Lieder ansehen und Angaben und Wissenswertes vorschlagen: Dateiname, Künstler, Titel, Jahr, Album, Ergebnis der Prüfung und deine Infos. Die Musik selbst bekommt Claude nicht. Was du davon übernimmst, entscheidest du.",
+                "Claude may then see these songs and propose details and facts: filename, artist, title, year, album, verdict and your facts. Claude does not get the music. You decide what to take over.",
+            );
+            let button = egui::Button::new(format!("💬 {} ({})", tr("Für Claude freigeben", "Hand to Claude"), list.len()));
+            if ui.add_enabled(free && !list.is_empty(), button).on_hover_text(hint).clicked() {
+                self.share_songs(&list);
+            }
+            connect = ui.button(tr("Verbinden …", "Connect …")).on_hover_text(tr("So findet Claude diese Lieder", "How Claude finds these songs")).clicked();
+            let n = self.share.active();
+            if n > 0 {
+                ui.label(format!("{n} {}", tr("Lieder freigegeben", "songs handed over")));
+                let hint = tr("Claude sieht die Lieder dann nicht mehr. Offene Vorschläge bleiben.", "Claude no longer sees the songs. Open proposals stay.");
+                if ui.button(tr("Freigabe beenden", "Stop sharing")).on_hover_text(hint).clicked() {
+                    self.stop_sharing();
+                }
+            }
+            let n = self.share.waiting_facts();
+            if n > 0 {
+                let t = tr("Neue Infos: # (💡 neben dem Lied)", "New facts: # (💡 next to the song)").replace('#', &n.to_string());
+                ui.label(RichText::new(t).color(colors::changed()));
+            }
+        });
         egui::Panel::bottom("check buttons").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -91,6 +119,7 @@ impl App {
                 if ui.add_enabled(free && !proposed.is_empty(), egui::Button::new(t)).clicked() {
                     for &i in &proposed {
                         (0..3).for_each(|f| self.rows[i].take_proposal(f));
+                        self.decided(i);
                     }
                 }
                 if ui.button(tr("Schließen", "Close")).clicked() {
@@ -103,14 +132,18 @@ impl App {
                 ui.add(egui::Label::new(RichText::new(t).size(11.5).weak()).wrap());
             });
         });
-        if v.only_open {
-            list.retain(|i| states[i] != Some(State::Fits));
-        }
         let mut act = None;
-        check_table(ui, &self.rows, &list, free, &mut act);
+        let facts = |r: &Row| self.share.facts(&r.data.path).len();
+        check_table(ui, &self.rows, &list, free, &facts, &mut act);
         match act {
-            Some(Act::Take(i, f)) => self.rows[i].take_proposal(f),
-            Some(Act::Keep(i)) => self.rows[i].declare_right(),
+            Some(Act::Take(i, f)) => {
+                self.rows[i].take_proposal(f);
+                self.decided(i);
+            }
+            Some(Act::Keep(i)) => {
+                self.rows[i].declare_right();
+                self.decided(i);
+            }
             Some(Act::Browse(url)) => self.browse(&url),
             Some(Act::LookUp(i)) => {
                 self.look_up(&ctx, i);
@@ -120,11 +153,61 @@ impl App {
             }
             None => {}
         }
+        if connect {
+            self.dialog = Some(Dialog::Claude(Some(CheckView { paths: std::mem::take(&mut v.paths), only_open: v.only_open })));
+        }
         stay
     }
 }
 
-fn check_table(ui: &mut Ui, rows: &[Row], list: &[usize], free: bool, act: &mut Option<Act>) {
+/// The program as a command, also after an update has replaced the running file.
+fn own_command() -> String {
+    let p = std::env::current_exe().map_or("consigliere".into(), |p| p.to_string_lossy().into_owned());
+    p.strip_suffix(" (deleted)").unwrap_or(&p).to_string()
+}
+
+/// How to connect Claude to this program.
+pub fn connect(ui: &mut Ui) -> bool {
+    let mut stay = true;
+    let program = own_command();
+    let quoted = if program.contains(' ') { format!("\"{program}\"") } else { program.clone() };
+    let part = |ui: &mut Ui, head: &str, text: &str, code: &str| {
+        super::caption(ui, head);
+        ui.add(egui::Label::new(text).wrap());
+        egui::Frame::new().fill(colors::label()).inner_margin(6).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(code).monospace().size(12.0)).wrap().selectable(true));
+        });
+        if ui.button(tr("Kopieren", "Copy")).clicked() {
+            ui.ctx().copy_text(code.to_string());
+        }
+        ui.add_space(8.0);
+    };
+    egui::Panel::bottom("connect buttons").show(ui, |ui| {
+        ui.add_space(4.0);
+        stay = !ui.button(tr("Schließen", "Close")).clicked();
+    });
+    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let t = tr(
+            "Einmal einrichten, dann kann Claude die Lieder sehen, die du unter „Angaben prüfen“ freigibst, und Vorschläge machen. Nötig ist Claude Code oder die Claude-App auf diesem Rechner; die Angaben zu den Liedern gehen dabei an Anthropic.",
+            "Set it up once, then Claude can see the songs you hand over under \"Check details\" and make proposals. It needs Claude Code or the Claude app on this computer; the details of the songs are sent to Anthropic.",
+        );
+        ui.add(egui::Label::new(t).wrap());
+        ui.add_space(8.0);
+        part(ui, "1a. Claude Code", tr("Diesen Befehl einmal im Terminal ausführen:", "Run this command once in a terminal:"), &format!("claude mcp add --scope user consigliere -- {quoted} --mcp"));
+        let json = serde_json::json!({"mcpServers": {"consigliere": {"command": program, "args": ["--mcp"]}}});
+        let t = tr("Oder in der Claude-App unter Einstellungen → Entwickler → Konfiguration bearbeiten eintragen und die App neu starten:", "Or enter this in the Claude app under Settings → Developer → Edit config, and restart the app:");
+        part(ui, tr("1b. Claude-App", "1b. Claude app"), t, &format!("{json:#}"));
+        let ask = tr(
+            "Sieh dir die Lieder an, die ich in Consigliere freigegeben habe. Prüfe Künstler, Titel und Jahr der unklaren und schlage zu jedem Lied ein bis zwei interessante Infos vor.",
+            "Look at the songs I have handed over in Consigliere. Check artist, title and year of the unclear ones and propose one or two interesting facts for every song.",
+        );
+        part(ui, tr("2. Claude bitten", "2. Ask Claude"), tr("Lieder freigeben, dann zum Beispiel:", "Hand over songs, then for example:"), ask);
+    });
+    stay
+}
+
+fn check_table(ui: &mut Ui, rows: &[Row], list: &[usize], free: bool, facts: &dyn Fn(&Row) -> usize, act: &mut Option<Act>) {
     TableBuilder::new(ui)
         .id_salt("checks")
         .striped(true)
@@ -135,7 +218,7 @@ fn check_table(ui: &mut Ui, rows: &[Row], list: &[usize], free: bool, act: &mut 
         .column(Width::initial(220.0).at_least(200.0).clip(true).resizable(true))
         .column(Width::exact(62.0))
         .column(Width::remainder().at_least(80.0).clip(true))
-        .column(Width::exact(104.0))
+        .column(Width::exact(136.0))
         .header(20.0, |mut h| {
             for t in [tr("Ergebnis", "Verdict"), tr("Künstler", "Artist"), tr("Titel", "Title"), tr("Jahr", "Year"), tr("Quelle", "Source"), ""] {
                 h.col(|ui| {
@@ -144,7 +227,7 @@ fn check_table(ui: &mut Ui, rows: &[Row], list: &[usize], free: bool, act: &mut 
             }
         })
         .body(|body| {
-            body.rows(44.0, list.len(), |mut line| {
+            body.rows(50.0, list.len(), |mut line| {
                 let i = list[line.index()];
                 let row = &rows[i];
                 let state = row.check_state();
@@ -164,9 +247,14 @@ fn check_table(ui: &mut Ui, rows: &[Row], list: &[usize], free: bool, act: &mut 
                 line.col(|ui| {
                     ui.vertical(|ui| {
                         ui.add_space(2.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         match row.check.as_ref().map(|c| &c.answer) {
                             Some(Ok(f)) if state != Some(State::Changed) => {
                                 for (text, url) in &f.sources {
+                                    if url.is_empty() {
+                                        ui.add(egui::Label::new(RichText::new(text).size(12.0)).truncate()).on_hover_text(text);
+                                        continue;
+                                    }
                                     let link = egui::Label::new(RichText::new(text).color(colors::link()).size(12.0)).truncate().sense(egui::Sense::click());
                                     if ui.add(link).on_hover_text(text).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                         *act = Some(Act::Browse(url.clone()));
@@ -182,7 +270,11 @@ fn check_table(ui: &mut Ui, rows: &[Row], list: &[usize], free: bool, act: &mut 
                 });
                 line.col(|ui| {
                     ui.add_enabled_ui(free, |ui| {
-                        if ui.button("🔎").on_hover_text(tr("Zum Lied nachschlagen", "Look up the song")).clicked() {
+                        let (name, hint) = match facts(row) {
+                            0 => ("🔎".to_string(), tr("Zum Lied nachschlagen", "Look up the song")),
+                            n => (format!("💡 {n}"), tr("Infos ansehen, die Claude vorschlägt", "See the facts Claude proposes")),
+                        };
+                        if ui.button(name).on_hover_text(hint).clicked() {
                             *act = Some(Act::LookUp(i));
                         }
                         let hint = tr("Die jetzigen Angaben stimmen, Vorschläge verwerfen", "The present values are right, drop the proposals");

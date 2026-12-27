@@ -101,7 +101,8 @@ Ein Ordner lässt sich gleich mitgeben: `./target/release/consigliere ~/Musik`
 4. Mit ▶ in den Ausschnitt hineinhören und bei Bedarf Beginn und Länge ändern.
 5. Rechts Zielordner, Länge und Format wählen, dann **Ausschnitte erstellen**.
 
-Bei einzelnen Liedern hilft 🔎 weiter, siehe unten.
+Bei einzelnen Liedern hilft 🔎 weiter, siehe unten. **Aktualisieren** gibt es auch hier: Es schreibt geänderte Angaben in die
+Musikdateien.
 
 Vorgegeben sind 20 Sekunden ab 0:30, sanft ein- und ausgeblendet. Die Dateinamen können aus Künstler und
 Titel bestehen oder nur aus einer Nummer, die nichts verrät. Die Lieder selbst werden dabei nicht verändert; nur der
@@ -189,6 +190,34 @@ Können Künstler, Titel und Jahr stimmen? **Angaben prüfen** beantwortet das f
 - Je Lied dauert es einige Sekunden, bei überlastetem Dienst auch eine halbe Minute. **Abbrechen** behält, was schon
   geprüft ist.
 
+### Claude mithelfen lassen
+
+Was MusicBrainz und Wikipedia nicht klären, kann [Claude](https://claude.ai) nachschlagen und dabei gleich Wissenswertes
+für das Quiz sammeln. Consigliere bringt dafür einen MCP-Server mit. Claude macht nur Vorschläge; was davon übernommen
+wird, entscheidet man in Consigliere.
+
+![Vorschläge von Claude](docs/claude.png)
+
+1. Einmal verbinden: **Hilfe → Mit Claude verbinden** zeigt den Befehl für Claude Code und den Eintrag für die Claude-App.
+   Nach der Installation als Paket lautet er:
+
+   ```sh
+   claude mcp add --scope user consigliere -- /usr/bin/consigliere --mcp
+   ```
+
+2. Unter **Angaben prüfen** auf **Für Claude freigeben** klicken. Freigegeben werden die Lieder, die dort gerade zu sehen
+   sind.
+3. Claude bitten, zum Beispiel: „Sieh dir die Lieder an, die ich in Consigliere freigegeben habe. Prüfe Künstler, Titel und
+   Jahr der unklaren und schlage zu jedem Lied ein bis zwei interessante Infos vor.“
+4. Bei geöffnetem Consigliere erscheinen die Vorschläge nach wenigen Sekunden, sonst beim nächsten Start. Künstler, Titel
+   und Jahr stehen als Vorschlag in der Liste, neue Infos hinter 💡 neben dem Lied. Dort lassen sie sich übernehmen oder
+   verwerfen.
+
+- Claude sieht von jedem freigegebenen Lied Dateiname, Künstler, Titel, Jahr, Album, das Ergebnis der Prüfung und die
+  eigenen Infos. Diese Angaben gehen an Anthropic. Die Musik und die Ordner bekommt Claude nicht.
+- Der Server kann keine Musikdateien lesen oder ändern. **Freigabe beenden** nimmt Claude den Zugriff wieder.
+- Auch Claude kann sich irren, deshalb gehört zu jedem Jahr und jeder Info ein Link. Am besten kurz hineinsehen.
+
 ### Gut zu wissen
 
 - **Jahre bitte prüfen.** Sie stammen aus MusicBrainz, einer von Freiwilligen gepflegten Datenbank. Übernommen
@@ -213,7 +242,7 @@ Können Künstler, Titel und Jahr stimmen? **Angaben prüfen** beantwortet das f
   Titel, an [MusicBrainz](https://musicbrainz.org); Titelbilder kommen vom
   [Cover Art Archive](https://coverartarchive.org). „Zum Lied nachschlagen“ und „Angaben prüfen“ fragen außerdem
   [Wikipedia](https://www.wikipedia.org). Google, Discogs und YouTube erfahren die Suchwörter erst, wenn man dort auf den
-  jeweiligen Knopf drückt. Musikdateien werden nie übertragen.
+  jeweiligen Knopf drückt. Claude erfährt nur etwas über Lieder, die man selbst freigibt. Musikdateien werden nie übertragen.
 - Ist die Paketquelle eingetragen, fragt das System wie bei allen anderen Quellen regelmäßig bei GitHub nach neuen
   Fassungen.
 

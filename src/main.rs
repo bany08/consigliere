@@ -14,9 +14,11 @@ mod i18n;
 mod id3v2;
 mod library;
 mod lists;
+mod mcp;
 mod online;
 mod quiz;
 mod settings;
+mod share;
 mod tags;
 mod tail;
 mod text;
@@ -96,6 +98,13 @@ impl Shot {
                 let paths: Vec<PathBuf> = a.rows.iter().map(|r| r.data.path.clone()).collect();
                 a.check_songs(ctx, &paths);
             }
+            page @ ("ideas" | "ideas song") => {
+                a.show_example();
+                if page == "ideas song" {
+                    a.look_up(ctx, 1);
+                }
+            }
+            "claude" => a.dialog = Some(Dialog::Claude(None)),
             "options" => a.dialog = Some(Dialog::Options(0)),
             "tags" => a.dialog = Some(Dialog::Options(3)),
             "columns" => a.dialog = Some(Dialog::Columns),
@@ -188,6 +197,15 @@ fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     find_helpers();
     let mut args = std::env::args_os().skip(1);
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--mcp") {
+        return match mcp::serve(&share::folder(), std::io::stdin().lock(), std::io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut shot = None;
     let mut page = String::new();
     let mut dark = false;

@@ -43,7 +43,7 @@ fn one_line(s: &str) -> String {
 // ------------------------------------------------------------ mark
 
 /// 16 characters from 0-9 and a-f by chance, a letter first.
-fn new_id() -> Result<String> {
+pub fn new_id() -> Result<String> {
     let mut b = [0u8; 8];
     getrandom::fill(&mut b).map_err(|e| e.to_string())?;
     let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();

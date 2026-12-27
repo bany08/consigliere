@@ -62,6 +62,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         colors::apply(ctx, self.s.look);
         self.receive();
+        self.listen(ctx);
         if self.page != Page::Clips || self.player.as_mut().is_some_and(|p| p.finished()) {
             self.player = None;
         }
@@ -198,6 +199,9 @@ impl App {
             ui.menu_button(tr("Hilfe", "Help"), |ui| {
                 if ui.button(tr("Platzhalter", "Placeholders")).clicked() {
                     self.dialog = Some(Dialog::Variables);
+                }
+                if ui.button(tr("Mit Claude verbinden …", "Connect Claude …")).clicked() {
+                    self.dialog = Some(Dialog::Claude(None));
                 }
                 if ui.button(tr("Über Consigliere", "About Consigliere")).clicked() {
                     self.dialog = Some(Dialog::About);
