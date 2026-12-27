@@ -37,7 +37,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { online: false, seconds: 60, start: 30, fade: true, hidden_names: false, tags: true, list: true, folder: PathBuf::new(), preset: String::new() }
+        Options { online: false, seconds: 20, start: 30, fade: true, hidden_names: false, tags: true, list: true, folder: PathBuf::new(), preset: String::new() }
     }
 }
 

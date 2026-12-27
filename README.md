@@ -93,7 +93,7 @@ Ein Ordner lässt sich gleich mitgeben: `./target/release/consigliere ~/Musik`
 
 Bei einzelnen Liedern hilft 🔎 weiter, siehe unten.
 
-Vorgegeben sind 60 Sekunden ab 0:30, sanft ein- und ausgeblendet. Die Dateinamen können aus Künstler und
+Vorgegeben sind 20 Sekunden ab 0:30, sanft ein- und ausgeblendet. Die Dateinamen können aus Künstler und
 Titel bestehen oder nur aus einer Nummer, die nichts verrät. Die Lieder selbst werden dabei nicht verändert; nur der
 Export für ein Online-Quiz speichert darin eine Kennung.
 
