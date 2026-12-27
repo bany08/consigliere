@@ -335,7 +335,7 @@ impl App {
 
     fn tools_menu(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         ui.menu_button(tr("🔧 Werkzeuge", "🔧 Tools"), |ui| {
-            if ui.button(tr("Arbeitsschritte …", "Workflow …")).clicked() {
+            if ui.button(tr("Texte aufräumen …", "Workflow …")).clicked() {
                 self.dialog = Some(Dialog::Workflow);
             }
             ui.menu_button(tr("Schreibweise der Spalte", "Case of the column"), |ui| {

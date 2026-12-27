@@ -19,7 +19,7 @@ impl App {
         let mut open = true;
         let (title, size) = match &d {
             Dialog::Options(_) => (tr("Einstellungen", "Options"), [620.0, 460.0]),
-            Dialog::Workflow => (tr("Arbeitsschritte", "Workflow"), [600.0, 460.0]),
+            Dialog::Workflow => (tr("Texte aufräumen", "Workflow"), [600.0, 460.0]),
             Dialog::Variables => (tr("Platzhalter", "Placeholders"), [520.0, 520.0]),
             Dialog::Columns => (tr("Spalten", "Columns"), [380.0, 520.0]),
             Dialog::Log => (tr("Protokoll", "Log"), [680.0, 380.0]),
@@ -385,7 +385,7 @@ impl App {
 
     fn workflow(&mut self, ui: &mut Ui) -> bool {
         let hint = tr(
-            "Diese Schritte laufen bei „Übernehmen“ (F5) von oben nach unten über die gewählten Felder.",
+            "Diese Regeln laufen bei „Übernehmen“ (F5) von oben nach unten über die gewählten Felder.",
             "\"Apply\" (F5) runs these steps from top to bottom on the chosen fields.",
         );
         ui.add(egui::Label::new(hint).wrap());
