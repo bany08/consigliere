@@ -50,8 +50,18 @@ Einstellen lässt sich das unter **Datei → Einstellungen → Tags**.
 
 Fertige Pakete für Linux, Windows und macOS stehen unter
 [Releases](https://github.com/bany08/consigliere/releases). Für Linux Mint und Ubuntu gibt es ein Installationspaket
-(`.deb`): herunterladen, doppelt anklicken, installieren, danach steht Consigliere im Menü. Eine neuere Fassung wird
-genauso darüber installiert; entfernen lässt es sich wie jedes andere Programm.
+(`.deb`): herunterladen, doppelt anklicken, installieren, danach steht Consigliere im Menü. Entfernen lässt es sich wie
+jedes andere Programm.
+
+Neue Fassungen kommen danach über die normale Aktualisierungsverwaltung oder mit:
+
+```sh
+sudo apt update && sudo apt upgrade
+```
+
+Dafür trägt das Paket bei der Installation eine signierte Paketquelle ein (`/etc/apt/sources.list.d/consigliere.sources`).
+Wer das nicht möchte, löscht die Datei oder schaltet die Quelle in den Paketquellen des Systems ab; dabei bleibt
+es auch nach Aktualisierungen. Beim Entfernen des Programms verschwindet sie mit.
 
 Die übrigen Pakete werden entpackt und direkt gestartet. Das Programm ist nicht signiert, deshalb
 warnen Windows und macOS beim ersten Start; was dann zu tun ist, steht beim Download.
@@ -176,6 +186,8 @@ Alles lässt sich dort auch von Hand ändern. In die Datei kommt es wie immer er
   [Cover Art Archive](https://coverartarchive.org). „Zum Lied nachschlagen“ fragt außerdem
   [Wikipedia](https://www.wikipedia.org). Google, Discogs und YouTube erfahren die Suchwörter erst, wenn man dort auf den
   jeweiligen Knopf drückt. Musikdateien werden nie übertragen.
+- Ist die Paketquelle eingetragen, fragt das System wie bei allen anderen Quellen regelmäßig bei GitHub nach neuen
+  Fassungen.
 
 ## Stand
 

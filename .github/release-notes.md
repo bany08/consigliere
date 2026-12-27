@@ -10,7 +10,7 @@ gebaut und sind noch nicht ausprobiert. Am besten zuerst mit Kopien der Musikdat
 | Andere Linux-Systeme (64 Bit) | `Consigliere-Linux.tar.gz` |
 
 Das Paket für Mint und Ubuntu mit einem Doppelklick installieren; danach steht Consigliere im Menü unter
-„Multimedia“. Alle anderen Dateien entpacken und Consigliere starten.
+„Multimedia“, und neue Fassungen kommen über die Aktualisierungsverwaltung. Alle anderen Dateien entpacken und Consigliere starten.
 
 Das Programm ist nicht signiert, deshalb warnen Windows und macOS beim ersten Start:
 

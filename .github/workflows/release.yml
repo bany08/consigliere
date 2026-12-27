@@ -100,3 +100,37 @@ jobs:
     steps:
       - name: Show the release
         run: gh release edit "$TAG" --draft=false
+
+  # The package source for apt, served by GitHub Pages. It holds only the newest version.
+  apt:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Get the package
+        run: gh release download "$TAG" --pattern Consigliere-Mint-Ubuntu.deb
+      - name: Build and sign the package source
+        env:
+          APT_KEY: ${{ secrets.APT_KEY }}
+        run: |
+          export GNUPGHOME="$(mktemp -d)"
+          gpg --batch --quiet --import <<< "$APT_KEY"
+          tools/apt.sh Consigliere-Mint-Ubuntu.deb site
+          rm -rf "$GNUPGHOME"
+          # What was signed must fit the key that the package brings along.
+          gpg --batch --dearmor --output key.gpg packaging/apt-key.asc
+          gpgv --keyring ./key.gpg site/dists/stable/InRelease > /dev/null
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5

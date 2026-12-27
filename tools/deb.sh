@@ -38,4 +38,39 @@ Description: Verwaltung für die eigene Musiksammlung
  .
  Manages music files: edit tags, rename, sort, find duplicates, make excerpts.
 END
+
+# New versions come through apt. The source is added once, at the first installation; whoever
+# removes or disables it afterwards is not asked again. It goes together with the program.
+source=/etc/apt/sources.list.d/consigliere.sources
+{
+  cat <<END
+#!/bin/sh
+set -e
+if [ "\$1" = install ] || { [ "\$1" = upgrade ] && dpkg --compare-versions "\$2" lt 0.4.2; }; then
+  mkdir -p /etc/apt/sources.list.d
+  cat > $source <<'SOURCE'
+# Consigliere: https://github.com/bany08/consigliere
+Types: deb
+URIs: https://bany08.github.io/consigliere/
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By:
+END
+  # The key is part of the file: indented, with a dot for the empty line.
+  sed 's/^$/./; s/^/ /' packaging/apt-key.asc
+  cat <<END
+SOURCE
+  chmod 644 $source
+fi
+END
+} > "$root/DEBIAN/preinst"
+cat > "$root/DEBIAN/postrm" <<END
+#!/bin/sh
+set -e
+case "\$1" in
+  remove|purge|abort-install) rm -f $source ;;
+esac
+END
+chmod 755 "$root/DEBIAN/preinst" "$root/DEBIAN/postrm"
 dpkg-deb --root-owner-group -Zxz --build "$root" "$output"
