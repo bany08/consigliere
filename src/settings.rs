@@ -153,6 +153,8 @@ pub struct Settings {
     /// Position in `tags::TYPES`; 0 stands for all types.
     pub file_type: usize,
     pub mask: String,
+    /// Masks the person wants to keep.
+    pub masks: Vec<String>,
     pub sub_folders: bool,
     pub auto_scan: bool,
     pub columns: Vec<Column>,
@@ -198,6 +200,8 @@ pub struct Settings {
     pub presets: Vec<convert::Preset>,
     pub source_after: SourceAfter,
     pub clips: crate::clip::Options,
+    /// What "Find and check details" looks for.
+    pub look_for: crate::check::Parts,
     pub mb_limit: u32,
     pub mb_score: u32,
     pub mb_seconds: u32,
@@ -215,6 +219,7 @@ impl Default for Settings {
             favourites: Vec::new(),
             file_type: 0,
             mask: String::new(),
+            masks: Vec::new(),
             sub_folders: false,
             auto_scan: true,
             columns: Column::preset(2),
@@ -263,6 +268,7 @@ impl Default for Settings {
             presets: convert::presets(),
             source_after: SourceAfter::Leave,
             clips: Default::default(),
+            look_for: Default::default(),
             mb_limit: 100,
             mb_score: 80,
             mb_seconds: 2,

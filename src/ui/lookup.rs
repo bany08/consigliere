@@ -48,6 +48,7 @@ impl App {
         self.web_search(ui, l);
         ui.separator();
         let (mut take, mut page) = (None, None);
+        let doing = self.net.as_ref().and_then(|j| j.doing.as_ref()).map(|d| d.0.clone()).unwrap_or_default();
         // Columns do not end at the buttons by themselves.
         let height = ui.available_height() - 26.0;
         ui.columns(2, |ui| {
@@ -55,12 +56,12 @@ impl App {
                 u.set_max_height(height);
             }
             caption(&mut ui[0], tr("Erschienen auf (MusicBrainz), das Älteste zuerst", "Released on (MusicBrainz), oldest first"));
-            records(&mut ui[0], l, height, free, &mut take);
+            records(&mut ui[0], l, &doing, height, free, &mut take);
             caption(&mut ui[1], tr("Über das Lied (Wikipedia)", "About the song (Wikipedia)"));
             let ideas = self.share.facts(&l.path);
             let shown = l.facts.len() + ideas.len();
             let below = if shown == 0 { 34.0 } else { (height * 0.5).min(40.0 + 100.0 * shown as f32) };
-            article(&mut ui[1], l, height - below, &mut page);
+            article(&mut ui[1], l, &doing, height - below, &mut page);
             ui[1].add_space(4.0);
             ui[1].add_enabled_ui(free, |ui| {
                 let mut decided = None;
@@ -145,10 +146,11 @@ fn song_fields(ui: &mut Ui, row: &mut Row) -> bool {
     again
 }
 
-fn waiting(ui: &mut Ui) {
+/// `doing` is what the program is busy with right now.
+fn waiting(ui: &mut Ui, doing: &str) {
     ui.horizontal(|ui| {
         ui.spinner();
-        ui.label(tr("Wird gesucht …", "Searching …"));
+        ui.add(egui::Label::new(if doing.is_empty() { tr("Wird gesucht …", "Searching …") } else { doing }).wrap());
     });
 }
 
@@ -156,9 +158,9 @@ fn failed(ui: &mut Ui, e: &str) {
     ui.add(egui::Label::new(RichText::new(e).color(colors::bad())).wrap());
 }
 
-fn records(ui: &mut Ui, l: &Lookup, mut height: f32, free: bool, take: &mut Option<Take>) {
+fn records(ui: &mut Ui, l: &Lookup, doing: &str, mut height: f32, free: bool, take: &mut Option<Take>) {
     let (list, first) = match &l.records {
-        None => return waiting(ui),
+        None => return waiting(ui, doing),
         Some(Err(e)) => return failed(ui, e),
         Some(Ok(r)) if r.list.is_empty() && !r.partial => {
             ui.add(egui::Label::new(tr("Nichts gefunden. Hilft vielleicht eine andere Schreibweise oben?", "Nothing found. Maybe another spelling above helps?")).wrap());
@@ -299,9 +301,9 @@ fn facts(ui: &mut Ui, l: &mut Lookup, height: f32, ideas: &[(usize, Fact)], deci
     changed
 }
 
-fn article(ui: &mut Ui, l: &Lookup, height: f32, page: &mut Option<String>) {
+fn article(ui: &mut Ui, l: &Lookup, doing: &str, height: f32, page: &mut Option<String>) {
     let a: &Article = match &l.article {
-        None => return waiting(ui),
+        None => return waiting(ui, doing),
         Some(Err(e)) => return failed(ui, e),
         Some(Ok(None)) => {
             ui.add(egui::Label::new(tr("Kein Artikel über dieses Lied gefunden. Die Knöpfe oben suchen im Internet weiter.", "No article about this song found. The buttons above search the web.")).wrap());

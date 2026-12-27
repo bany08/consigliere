@@ -63,6 +63,8 @@ impl App {
             ui.centered_and_justified(|ui| {
                 let text = if self.busy() {
                     tr("Dateien werden gelesen …", "Reading files …")
+                } else if self.mask_hides() {
+                    super::left::nothing_fits()
                 } else if !self.s.sub_folders {
                     tr(
                         "Direkt in diesem Ordner sind keine Musikdateien.\nLinks unten schließt „Unterordner“ auch die Ordner darunter ein.",
@@ -207,9 +209,9 @@ impl App {
             Act::Fill => self.fill_selection(),
             Act::Revert => {
                 for i in self.chosen() {
-                    let (skip, check) = (self.rows[i].skip, self.rows[i].check.take());
+                    let (skip, check, extras) = (self.rows[i].skip, self.rows[i].check.take(), std::mem::take(&mut self.rows[i].extras));
                     self.rows[i] = Row::new(self.rows[i].data.clone());
-                    (self.rows[i].skip, self.rows[i].check) = (skip, check);
+                    (self.rows[i].skip, self.rows[i].check, self.rows[i].extras) = (skip, check, extras);
                 }
                 self.number_rows();
             }
@@ -305,7 +307,7 @@ fn cell(ui: &mut Ui, app: &App, row: &Row, c: &Column, blue: bool, i: usize, act
         match (c, &row.result) {
             (Column::Result, Some(Err(_))) => colors::bad(),
             (Column::Result, Some(Ok(_))) => colors::good(),
-            (Column::Check, _) => row.check_state().map_or(colors::text(), super::check::state_color),
+            (Column::Check, _) => row.verdict().map_or(colors::text(), super::check::state_color),
             _ => colors::text(),
         }
     };
@@ -338,7 +340,7 @@ fn context(ui: &mut Ui, i: usize, n: usize, c: &Column, acts: &mut Vec<Act>) {
     ui.separator();
     item(ui, tr("Alle Tags bearbeiten …  (Strg+G)", "Full tag edit …  (Ctrl+G)"), Act::Editor(i));
     item(ui, tr("Zum Lied nachschlagen …  (Strg+L)", "Look up the song …  (Ctrl+L)"), Act::LookUp(i));
-    item(ui, tr("Angaben prüfen …", "Check details …"), Act::Check);
+    item(ui, tr("Angaben suchen und prüfen …", "Find and check details …"), Act::Check);
     item(ui, tr("Eigenschaften …  (Strg+P)", "Properties …  (Ctrl+P)"), Act::Properties(i));
     if matches!(c, Column::Field(_) | Column::Name | Column::NewName) {
         item(ui, tr("Zelle bearbeiten  (F2)", "Edit cell  (F2)"), Act::Edit(i, n));

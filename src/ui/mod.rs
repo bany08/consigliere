@@ -358,7 +358,7 @@ impl App {
                     }
                 }
             });
-            if ui.button(tr("Angaben prüfen …", "Check details …")).on_hover_text(tr("Können Künstler, Titel und Jahr stimmen?", "Can artist, title and year be right?")).clicked() {
+            if ui.button(tr("Angaben suchen und prüfen …", "Find and check details …")).on_hover_text(tr("Prüft Künstler, Titel und Jahr und sucht fehlende Genres und Filme. Überschrieben wird nichts.", "Checks artist, title and year and finds missing genres and films. Nothing is overwritten.")).clicked() {
                 let rows = if self.selected.len() > 1 { self.chosen() } else { self.active() };
                 self.open_check(&rows);
             }
@@ -416,6 +416,9 @@ impl App {
                 ui.add(egui::ProgressBar::new(part).desired_width(180.0).text(format!("{} / {}", j.done, j.total)));
                 if ui.small_button(tr("Abbrechen", "Cancel")).clicked() {
                     j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some((doing, _)) = &j.doing {
+                    ui.add(egui::Label::new(RichText::new(doing).weak()).truncate());
                 }
             } else {
                 ui.label(&self.status);

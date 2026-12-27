@@ -13,6 +13,7 @@ use crate::app::{App, Row};
 use crate::check::{Check, Finding, State};
 use crate::i18n::tr;
 use crate::library::write_safely;
+use crate::offers::{Offer, Original, ALBUM, COVER, FILM, GENRE};
 use crate::quiz::{self, Fact};
 
 const SONGS: &str = "songs.json";
@@ -20,6 +21,7 @@ const SONGS: &str = "songs.json";
 const LOOK: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Song {
     /// Never told to Claude.
     pub path: PathBuf,
@@ -29,9 +31,14 @@ pub struct Song {
     pub title: String,
     pub year: String,
     pub album: String,
+    pub genre: String,
+    pub film: String,
+    pub has_cover: bool,
     pub verdict: String,
     /// Artist, title and year as the services have them, if different.
     pub proposals: [Option<String>; 3],
+    /// Genres and films they propose.
+    pub offers: [Vec<String>; 2],
     pub sources: Vec<(String, String)>,
     /// Text and source of the facts the song already has.
     pub facts: Vec<(String, String)>,
@@ -48,18 +55,43 @@ pub struct Batch {
     pub done: Vec<usize>,
 }
 
+/// Details that are not about right or wrong.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct More {
+    pub genre: Option<String>,
+    pub film: Option<String>,
+    pub album: Option<Original>,
+}
+
+impl More {
+    pub fn is_empty(&self) -> bool {
+        *self == More::default()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Idea {
-    /// Artist, title and year; all empty means that the present values are right.
-    Details { song: usize, proposals: [Option<String>; 3], reason: String, source: String },
+    /// All empty means that the present values are right.
+    Details {
+        song: usize,
+        /// Artist, title and year.
+        proposals: [Option<String>; 3],
+        #[serde(default)]
+        more: More,
+        reason: String,
+        source: String,
+    },
+    /// `image` is the address of the picture.
+    Cover { song: usize, image: String, reason: String, source: String },
     Fact { song: usize, text: String, source: String },
 }
 
 impl Idea {
     pub fn song(&self) -> usize {
         match self {
-            Idea::Details { song, .. } | Idea::Fact { song, .. } => *song,
+            Idea::Details { song, .. } | Idea::Cover { song, .. } | Idea::Fact { song, .. } => *song,
         }
     }
 }
@@ -159,7 +191,7 @@ impl Share {
             .filter(|(_, s, _)| s.path == path)
             .filter_map(|(n, _, i)| match i {
                 Idea::Fact { text, source, .. } => Some((n, Fact { text: text.clone(), source: source.clone() })),
-                Idea::Details { .. } => None,
+                Idea::Details { .. } | Idea::Cover { .. } => None,
             })
             .collect()
     }
@@ -235,11 +267,31 @@ impl Row {
             title,
             year,
             album: self.values[crate::fields::ALBUM].clone(),
+            genre: self.values[crate::fields::GENRE].clone(),
+            film: self.values[crate::fields::FILM].clone(),
+            has_cover: self.data.pictures > 0,
+            offers: [GENRE, FILM].map(|w| self.offers(w).iter().map(Offer::text).collect()),
             verdict: state.map_or("not checked", State::key).into(),
-            proposals: self.proposals(),
-            sources: answer.map(|f| f.sources.clone()).unwrap_or_default(),
+            proposals: self.proposals().map(|p| p.into_iter().next()),
+            sources: answer.map(|f| f.sources.clone()).unwrap_or_default().into_iter().chain(self.extra_sources().into_iter().cloned()).collect(),
             facts: quiz::facts(&self.user).into_iter().map(|f| (f.text, f.source)).collect(),
         }
+    }
+
+    fn hear_more(&mut self, proposals: &[Option<String>; 3], more: &More, reason: &str, source: &str) {
+        let now = self.check_values();
+        let better: [String; 2] = std::array::from_fn(|i| proposals[i].clone().unwrap_or_else(|| now[i].clone()));
+        for (which, offer) in [(GENRE, more.genre.clone().map(Offer::Text)), (FILM, more.film.clone().map(Offer::Text)), (ALBUM, more.album.clone().map(Offer::Album))] {
+            if let Some(o) = offer {
+                self.add_offer(which, o, better.clone(), (format!("Claude: {reason}"), source.to_string()));
+            }
+        }
+    }
+
+    fn hear_cover(&mut self, image: &str, reason: &str, source: &str) {
+        let [artist, title, _] = self.check_values();
+        let source = (format!("Claude: {reason}"), if source.is_empty() { image } else { source }.to_string());
+        self.add_offer(COVER, Offer::Cover { link: image.into(), picture: None }, [artist, title], source);
     }
 
     /// Shows what Claude says about artist, title and year next to what the services say.
@@ -251,12 +303,18 @@ impl Row {
         let mut f: Finding = old.and_then(|c| c.answer.ok()).unwrap_or_default();
         for (i, p) in proposals.iter().enumerate() {
             if p.as_ref().is_some_and(|p| *p != now[i]) {
-                f.proposals[i].clone_from(p);
+                // What was proposed before stays as a second choice.
+                let old = std::mem::replace(&mut f.proposals[i], p.clone());
+                f.others[i].retain(|o| Some(o) != p.as_ref());
+                f.others[i].splice(0..0, old.filter(|o| Some(o) != p.as_ref() && *o != now[i]));
                 f.known = true;
                 kept = None;
             }
         }
-        f.sources.push((format!("Claude: {reason}"), source.to_string()));
+        let said = (format!("Claude: {reason}"), source.to_string());
+        if !f.sources.contains(&said) {
+            f.sources.push(said);
+        }
         self.check = Some(Check { asked: now, answer: Ok(f), kept });
     }
 }
@@ -270,10 +328,26 @@ impl App {
         let reason = tr("Single von 1982, 2004 ist der Sampler", "single of 1982, 2004 is the sampler").to_string();
         let text = tr("Das Lied entstand für den Film „Rocky III“.", "The song was made for the film \"Rocky III\".").to_string();
         self.share.ideas = vec![
-            Some(Idea::Details { song: 1, proposals: [None, None, Some("1982".into())], reason, source: source.clone() }),
+            Some(Idea::Details {
+                song: 1,
+                proposals: [None, None, Some("1982".into())],
+                more: More { genre: Some("Rock".into()), film: Some("Rocky III".into()), album: Some(Original { title: "Eye of the Tiger".into(), year: "1982".into(), track: Some((1, 9)) }) },
+                reason,
+                source: source.clone(),
+            }),
             Some(Idea::Fact { song: 1, text, source }),
+            Some(Idea::Details { song: 1, proposals: Default::default(), more: More { genre: Some("Rock, Filmmusik".into()), ..Default::default() }, reason: tr("Titellied des Films", "theme of the film").into(), source: String::new() }),
         ];
-        self.show_ideas(0, None);
+        // A picture of its own, so that nothing has to be loaded.
+        let mut art = std::io::Cursor::new(Vec::new());
+        let paint = |x: u32, y: u32| if (x as i32 - 100).pow(2) + (y as i32 - 100).pow(2) < 3600 { image::Rgb([240, 190, 60]) } else { image::Rgb([30, 60 + y as u8 / 2, 110]) };
+        if image::RgbImage::from_fn(200, 200, paint).write_to(&mut art, image::ImageFormat::Png).is_ok() {
+            let link = "https://example.org/cover.png".to_string();
+            self.share.ideas.push(Some(Idea::Cover { song: 1, image: link.clone(), reason: tr("Titelbild der Single", "cover of the single").into(), source: String::new() }));
+            self.show_ideas(0, None);
+            let path = self.rows[rows[1]].data.path.clone();
+            self.picture_loaded(path, &link, crate::cover::prepare(art.into_inner(), 1000));
+        }
         self.open_check(&rows);
     }
 
@@ -318,7 +392,7 @@ impl App {
                 let new = self.share.ideas.len() - from;
                 if new > 0 {
                     self.show_ideas(from, None);
-                    self.status = format!("{new} {}", tr("neue Rückmeldungen von Claude, siehe „Angaben prüfen“", "new answers from Claude, see \"Check details\""));
+                    self.status = format!("{new} {}", tr("neue Rückmeldungen von Claude, siehe „Angaben suchen und prüfen“", "new answers from Claude, see \"Find and check details\""));
                 }
             }
             Err(e) => self.share_failed(Err(e)),
@@ -332,12 +406,25 @@ impl App {
         let mut settled = Vec::new();
         let mut any = false;
         for (n, path, idea) in ideas {
-            let Idea::Details { proposals, reason, source, .. } = idea else { continue };
             let Some(row) = self.rows.iter_mut().find(|r| r.data.path == path) else { continue };
-            row.hear(&proposals, &reason, &source);
+            let (proposals, more, reason, source) = match idea {
+                Idea::Details { proposals, more, reason, source, .. } => (proposals, more, reason, source),
+                Idea::Cover { image, reason, source, .. } => {
+                    row.hear_cover(&image, &reason, &source);
+                    any = true;
+                    continue;
+                }
+                Idea::Fact { .. } => continue,
+            };
+            // A song that was not checked is not "unknown" because of a genre.
+            if more.is_empty() || proposals.iter().any(Option::is_some) {
+                row.hear(&proposals, &reason, &source);
+            }
+            row.hear_more(&proposals, &more, &reason, &source);
             any = true;
             let now = row.check_values();
-            if proposals.iter().zip(&now).all(|(p, v)| p.as_ref().is_none_or(|p| p == v)) {
+            let same = proposals.iter().zip(&now).all(|(p, v)| p.as_ref().is_none_or(|p| p == v));
+            if same && (more.is_empty() || [GENRE, FILM, ALBUM].iter().all(|&w| row.offers(w).is_empty())) {
                 // Nothing to decide.
                 settled.push(n);
             }
@@ -349,14 +436,18 @@ impl App {
         self.share_failed(r);
     }
 
-    /// The person has decided about artist, title and year of this row, unless something is still open.
+    /// The person has decided about the proposals for this row, unless something is still open.
     pub fn decided(&mut self, row: usize) {
         let r = &self.rows[row];
-        if r.check_state() == Some(State::Doubt) {
-            return;
-        }
+        let details = r.check_state() != Some(State::Doubt) && [GENRE, FILM, ALBUM].iter().all(|&w| r.offers(w).is_empty());
+        let cover = r.offers(COVER).is_empty();
         let path = r.data.path.clone();
-        let done: Vec<usize> = self.share.open().filter(|(_, s, i)| s.path == path && matches!(i, Idea::Details { .. })).map(|(n, ..)| n).collect();
+        let over = |i: &Idea| match i {
+            Idea::Details { .. } => details,
+            Idea::Cover { .. } => cover,
+            Idea::Fact { .. } => false,
+        };
+        let done: Vec<usize> = self.share.open().filter(|(_, s, i)| s.path == path && over(i)).map(|(n, ..)| n).collect();
         let r = self.share.settle(&done);
         self.share_failed(r);
     }
@@ -416,10 +507,61 @@ pub mod tests {
         a.listen(&ctx);
         let path = a.rows[1].data.path.clone();
         assert_eq!((a.rows[1].check_state(), a.unsaved(), a.share.facts(&path).len()), (Some(State::Doubt), 0, 1));
-        (0..3).for_each(|f| a.rows[1].take_proposal(f));
+        (0..3).for_each(|f| a.rows[1].take_proposal(f, 0));
         a.decided(1);
         assert_eq!((a.rows[1].check_values(), a.unsaved()), (["Band".into(), "Lied".into(), "1982".into()], 1));
         a.fact_decided(a.share.facts(&path)[0].0);
+        a.stop_sharing();
+        assert_eq!((std::fs::read_dir(&dir).unwrap().count(), a.log.len()), (0, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(music).unwrap();
+    }
+
+    #[test]
+    fn further_proposals_wait_for_a_decision_too() {
+        let (music, dir) = (crate::tags::tests::samples("further").0, folder("further-ideas"));
+        let (ctx, mut a) = crate::app::tests::app_in(&music);
+        for (f, v) in [(crate::fields::ARTIST, "Band"), (crate::fields::TITLE, "Lied"), (crate::fields::GENRE, "Pop"), (crate::fields::FILM, ""), (crate::fields::ALBUM, "Hits"), (crate::fields::YEAR, "1982"), (crate::fields::ORIGINAL_YEAR, "")] {
+            a.rows[1].values[f] = v.into();
+        }
+        a.share = Share::load(Some(dir.clone())).unwrap();
+        a.share_songs(&[0, 1]);
+        let idea = |more, a: &mut App| {
+            add_idea(&dir, &a.share.batch, &Idea::Details { song: 1, proposals: Default::default(), more, reason: "x".into(), source: "https://x".into() }).unwrap();
+            a.share.looked = None;
+            a.listen(&ctx);
+        };
+        let album = Original { title: "Platte".into(), year: "1983".into(), track: None };
+        idea(More { genre: Some("Rock, Pop".into()), film: Some("Film".into()), album: Some(album) }, &mut a);
+        add_idea(&dir, &a.share.batch, &Idea::Cover { song: 1, image: "https://x/a.jpg".into(), reason: "x".into(), source: String::new() }).unwrap();
+        a.share.looked = None;
+        a.listen(&ctx);
+        let before = a.rows[1].values.clone();
+        assert_eq!((a.rows[1].check_state(), a.rows[1].verdict(), a.rows[1].unseen_covers().next()), (None, Some(State::Offer), Some("https://x/a.jpg")));
+        // After a new start everything is there again.
+        a.rows[1].extras = Default::default();
+        a.show_ideas(0, None);
+        assert_eq!(a.rows[1].values, before);
+        [GENRE, FILM].into_iter().for_each(|w| a.rows[1].take_offer(w, 0));
+        a.decided(1);
+        assert!(a.share.batch.done.is_empty(), "the album is still open");
+        a.rows[1].take_offer(ALBUM, 0);
+        a.decided(1);
+        assert_eq!(a.share.batch.done, [0]);
+        let v = [crate::fields::GENRE, crate::fields::FILM, crate::fields::ALBUM].map(|f| a.rows[1].values[f].as_str());
+        assert_eq!((v, a.rows[1].year()), (["Rock, Pop", "Film", "Platte"], "1982"));
+        let path = a.rows[1].data.path.clone();
+        a.picture_loaded(path, "https://x/a.jpg", crate::cover::prepare(crate::cover::tests::png(9, 9), 100));
+        a.rows[1].take_offer(COVER, 0);
+        a.decided(1);
+        assert_eq!((a.share.batch.done.len(), a.rows[1].pics.is_some(), a.rows[1].has_offers()), (2, true, false));
+        // What is there already needs no decision; dropping is one.
+        idea(More { film: Some("Film".into()), ..Default::default() }, &mut a);
+        assert_eq!(a.share.batch.done.len(), 3);
+        idea(More { film: Some("Anderer".into()), ..Default::default() }, &mut a);
+        a.rows[1].declare_right();
+        a.decided(1);
+        assert_eq!((a.share.batch.done.len(), a.rows[1].values[crate::fields::FILM].as_str()), (4, "Film"));
         a.stop_sharing();
         assert_eq!((std::fs::read_dir(&dir).unwrap().count(), a.log.len()), (0, 0));
         std::fs::remove_dir_all(dir).unwrap();
@@ -436,10 +578,21 @@ pub mod tests {
         // A missing title can be proposed too.
         r.hear(&[None, Some("Lied".into()), None], "Dateiname", "");
         assert_eq!(r.check_state(), Some(State::Doubt));
-        r.take_proposal(1);
+        r.take_proposal(1, 0);
         assert_eq!(r.check_state(), Some(State::Fits));
         r.hear(&[Some("Band".into()), None, Some("1982".into())], "Single", "https://x");
-        assert_eq!(r.proposals(), [None, None, Some("1982".into())]);
+        assert_eq!(r.proposals(), [vec![], vec![], vec!["1982".to_string()]]);
+        // Another opinion stands next to it, also after hearing both again.
+        for _ in 0..2 {
+            r.hear(&[None, None, Some("1981".into())], "Album", "https://x");
+            assert_eq!(r.proposals()[2], ["1981", "1982"]);
+            r.hear(&[None, None, Some("1982".into())], "Single", "https://x");
+            assert_eq!(r.proposals()[2], ["1982", "1981"]);
+        }
+        let mut other = Row::new(r.data.clone());
+        (other.values, other.check) = (r.values.clone(), r.check.clone());
+        other.take_proposal(2, 1);
+        assert_eq!((other.year(), other.check_state(), other.proposals()[2].len()), ("1981", Some(State::Fits), 0));
         r.declare_right();
         assert_eq!(r.check_state(), Some(State::Fits));
         // Agreeing does not turn an unknown song into a known one.

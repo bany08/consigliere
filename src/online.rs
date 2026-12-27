@@ -4,12 +4,15 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::Value;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use crate::i18n::tr;
 
@@ -70,6 +73,38 @@ fn agent() -> ureq::Agent {
 thread_local! {
     /// Set by the person to stop the work of this thread.
     static STOP: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    /// Hears what is being asked.
+    static TELL: RefCell<Option<Tell>> = const { RefCell::new(None) };
+}
+
+/// Gets a line for the person; `true` if it takes the place of the one before.
+pub type Tell = Box<dyn Fn(String, bool)>;
+
+pub fn tell_with(tell: Option<Tell>) {
+    TELL.set(tell);
+}
+
+fn tell(line: String, instead: bool) {
+    TELL.with_borrow(|t| {
+        if let Some(t) = t {
+            t(line, instead);
+        }
+    });
+}
+
+/// What a question is about, in the words of the person.
+fn purpose(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("https://").and_then(|u| u.split_once(".wikipedia.org")) {
+        return format!("Wikipedia ({}): {}", rest.0, tr("Artikel suchen", "looking for an article"));
+    }
+    let what = if url.contains("/recording/") {
+        tr("Veröffentlichungen suchen", "looking for releases")
+    } else if url.contains("/artist/") {
+        tr("Musikrichtung des Künstlers suchen", "looking for the style of the artist")
+    } else {
+        tr("Album suchen", "looking for the album")
+    };
+    format!("MusicBrainz: {what}")
 }
 
 /// From now on questions asked in this thread end early if `stop` is set.
@@ -99,6 +134,7 @@ const PAUSES: [u64; 20] = [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5,
 /// A busy server answers 503, or 429 if it was asked too often. Then the question is repeated.
 fn get(url: &str, query: &[(&str, &str)]) -> Result<Value> {
     let mut pauses = PAUSES.into_iter();
+    tell(purpose(url), false);
     loop {
         wait_turn();
         let mut request = agent().get(url).config().http_status_as_error(false).build().header("Accept", "application/json");
@@ -121,6 +157,9 @@ fn get(url: &str, query: &[(&str, &str)]) -> Result<Value> {
             _ => return Err(format!("{}: {status}", tr("Der Dienst meldet einen Fehler", "The service reports an error"))),
         };
         let Some(wait) = pauses.next() else { return Err(problem) };
+        let (n, all) = (PAUSES.len() - pauses.len() + 1, PAUSES.len() + 1);
+        let busy = tr("Dienst überlastet, Versuch # von", "service is busy, try # of").replace('#', &n.to_string());
+        tell(format!("{} – {busy} {all}", purpose(url)), true);
         if !pause(Duration::from_secs(asked.unwrap_or(0).clamp(wait, 30))) {
             return Err(tr("Abgebrochen", "Cancelled").into());
         }
@@ -146,13 +185,6 @@ pub fn search(artist: &str, album: &str, limit: u32, min_score: u32) -> Result<V
 pub fn album(id: &str) -> Result<Album> {
     let inc = "labels+recordings+artist-credits+artist-rels+recording-rels+recording-level-rels+work-rels+work-level-rels";
     Ok(parse_album(&get(&format!("{SERVER}/release/{id}"), &[("inc", inc), ("fmt", "json")])?))
-}
-
-/// The year in which this song by this artist was first released, if the server knows one
-/// before `known`. Asking only for earlier ones keeps the answers small; a busy server
-/// refuses large ones first.
-pub fn first_year(artist: &str, title: &str, known: Option<u32>) -> Result<Option<u32>> {
-    look_back(&main_artist(artist), &plain_title(title), known, |_| true)
 }
 
 /// Asks for earlier and earlier releases until there are none. `each` sees every answer
@@ -499,14 +531,14 @@ pub fn words(artist: &str, title: &str) -> String {
     format!("{} {}", main_artist(artist), plain_title(title)).trim().to_string()
 }
 
-/// The broad style of an artist, from the styles people voted for at the server.
-pub fn genre(artist: &str) -> Result<Option<&'static str>> {
+/// The broad styles of an artist, from the styles people voted for at the server. The best first.
+pub fn genres(artist: &str) -> Result<Vec<&'static str>> {
     let artist = main_artist(artist);
     if letters(&artist).is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let v = get(&format!("{SERVER}/artist/"), &[("query", &format!("artist:{}", quoted(&artist))), ("limit", "5"), ("fmt", "json")])?;
-    Ok(artist_genre(&v, &artist))
+    Ok(artist_genres(&v, &artist))
 }
 
 /// Broad styles and what belongs to them. The first match counts, so "pop punk" is punk and "synth-pop" is pop.
@@ -542,16 +574,21 @@ fn broad_genre(style: &str) -> Option<&'static str> {
     ALL.iter().find(|(_, r)| r.is_match(style)).map(|(name, _)| *name)
 }
 
-fn artist_genre(v: &Value, artist: &str) -> Option<&'static str> {
+fn artist_genres(v: &Value, artist: &str) -> Vec<&'static str> {
     let wanted = letters(artist);
-    let found = list(&v["artists"]).iter().find(|a| letters(&s(&a["name"])) == wanted || list(&a["aliases"]).iter().any(|x| letters(&s(&x["name"])) == wanted))?;
+    let named = |a: &&Value| letters(&s(&a["name"])) == wanted || list(&a["aliases"]).iter().any(|x| letters(&s(&x["name"])) == wanted);
+    let Some(found) = list(&v["artists"]).iter().find(named) else { return Vec::new() };
     let mut votes: BTreeMap<&'static str, i64> = BTreeMap::new();
     for t in list(&found["tags"]) {
         if let Some(g) = broad_genre(&s(&t["name"])) {
             *votes.entry(g).or_default() += t["count"].as_i64().unwrap_or(0);
         }
     }
-    votes.into_iter().filter(|(_, n)| *n > 0).max_by_key(|(_, n)| *n).map(|(g, _)| g)
+    let mut votes: Vec<(&'static str, i64)> = votes.into_iter().filter(|(_, n)| *n > 0).collect();
+    votes.sort_by_key(|v| -v.1);
+    // Styles with far fewer votes than the first are chance.
+    let most = votes.first().map_or(0, |v| v.1);
+    votes.into_iter().take(3).filter(|v| v.1 * 3 >= most).map(|v| v.0).collect()
 }
 
 /// Letters and digits only, so that spelling and punctuation matter less.
@@ -660,6 +697,46 @@ pub fn cover(id: &str) -> Result<Option<Vec<u8>>> {
         Err(ureq::Error::StatusCode(404)) => Ok(None),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// Finds only computers on the internet. A link from elsewhere must not lead into the network at home.
+#[derive(Debug, Default)]
+struct Outside(DefaultResolver);
+
+impl Resolver for Outside {
+    fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+        let all = self.0.resolve(uri, config, timeout)?;
+        let mut good = self.empty();
+        all.iter().filter(|a| is_outside(a.ip())).for_each(|a| good.push(*a));
+        if good.is_empty() { Err(ureq::Error::HostNotFound) } else { Ok(good) }
+    }
+}
+
+fn is_outside(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || a == 0 || a >= 224 || a == 100 && (64..128).contains(&b) || a == 192 && b == 0 || a == 198 && (b == 18 || b == 19))
+        }
+        IpAddr::V6(ip) => {
+            // Public addresses begin with 2 or 3; two ranges among them can carry one of the old kind.
+            let s = ip.segments();
+            s[0] & 0xe000 == 0x2000 && s[0] != 0x2002 && !(s[0] == 0x2001 && s[1] == 0)
+        }
+    }
+}
+
+/// Loads a picture from a link that somebody else has chosen.
+pub fn picture(link: &str) -> Result<Vec<u8>> {
+    let host = link.strip_prefix("https://").and_then(|l| l.split(['/', '?', '#']).next()).unwrap_or_default();
+    tell(format!("{}: {host}", tr("Titelbild laden", "loading a cover")), false);
+    let config = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).user_agent(AGENT).https_only(true).proxy(None).build();
+    let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), Outside::default());
+    let mut answer = agent.get(link).call().map_err(|e| match e {
+        ureq::Error::StatusCode(404) => tr("Dort gibt es kein Bild mehr.", "There is no picture any more.").to_string(),
+        e => e.to_string(),
+    })?;
+    answer.body_mut().with_config().limit(MAX_COVER).read_to_vec().map_err(|e| e.to_string())
 }
 
 fn s(v: &Value) -> String {
@@ -848,6 +925,19 @@ mod tests {
     }
 
     #[test]
+    fn links_do_not_lead_into_the_network_at_home() {
+        for ip in ["127.0.0.1", "10.1.2.3", "192.168.178.1", "172.16.0.1", "169.254.169.254", "0.0.0.0", "100.64.0.1", "224.0.0.1", "::1", "fe80::1", "fd00::1", "::ffff:192.168.0.1", "2002:c0a8:1::1"] {
+            assert!(!is_outside(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "207.241.224.2", "2620:0:862:ed1a::2:b"] {
+            assert!(is_outside(ip.parse().unwrap()), "{ip}");
+        }
+        for link in ["http://example.org/a.jpg", "https://localhost/a.jpg", "https://127.0.0.1/a.jpg", "file:///etc/hosts", "https://[::1]/a.jpg"] {
+            assert!(picture(link).is_err(), "{link}");
+        }
+    }
+
+    #[test]
     fn waiting_ends_when_the_person_cancels() {
         assert!(pause(Duration::from_millis(1)));
         let stop = Arc::new(AtomicBool::new(false));
@@ -911,8 +1001,10 @@ mod tests {
             {"name": "Andere", "tags": [{"name": "jazz", "count": 50}]},
             {"name": "The Band", "tags": [{"name": "rock", "count": 4}, {"name": "hard rock", "count": 3}, {"name": "pop", "count": 6}, {"name": "british", "count": 20}]}
         ]});
-        assert_eq!(artist_genre(&v, "Band"), Some("Rock"));
-        assert_eq!(artist_genre(&v, "Niemand"), None);
+        assert_eq!(artist_genres(&v, "Band").first(), Some(&"Rock"));
+        assert!(artist_genres(&v, "Niemand").is_empty());
+        let v = serde_json::json!({"artists": [{"name": "Band", "tags": [{"name": "soul", "count": 4}, {"name": "disco", "count": 9}, {"name": "metal", "count": 1}, {"name": "pop", "count": 3}, {"name": "folk", "count": 3}]}]});
+        assert_eq!(artist_genres(&v, "Band"), ["Disco", "Soul", "Folk"]);
     }
 
     /// Asks the real server, see below.
@@ -921,7 +1013,7 @@ mod tests {
     fn live_genres() {
         let mut wrong = 0;
         for (artist, want) in [("ABBA", "Pop"), ("Queen", "Rock"), ("Bob Marley & The Wailers", "Reggae"), ("Metallica", "Metal")] {
-            let g = genre(artist);
+            let g = genres(artist).map(|g| g.first().copied());
             let good = matches!(&g, Ok(Some(g)) if *g == want);
             println!("{} {artist}: {g:?}, expected {want}", if good { "ok   " } else { "WRONG" });
             wrong += u32::from(!good);
@@ -929,26 +1021,16 @@ mod tests {
         assert_eq!(wrong, 0);
     }
 
-    /// Asks the real server, see below.
+    /// A proposed cover arrives and becomes small, also by way of other addresses.
     #[test]
     #[ignore]
-    fn live_first_years() {
-        let mut wrong = 0;
-        for (artist, title, known, years) in [
-            ("Queen", "Bohemian Rhapsody (Remastered 2011)", Some(2011), Some(1975..=1975)),
-            ("ABBA", "Dancing Queen", None, Some(1976..=1976)),
-            ("Survivor", "Eye of the Tiger", None, Some(1982..=1982)),
-            ("a-ha", "Take On Me", Some(2004), Some(1984..=1985)),
-            ("The Beatles", "Hey Jude", Some(2000), Some(1968..=1968)),
-            ("Céline Dion", "My Heart Will Go On", Some(1997), None),
-            ("Gibtesnichtband", "Gibtesnichtlied", None, None),
-        ] {
-            let y = first_year(artist, title, known);
-            let good = matches!((&y, &years), (Ok(None), None)) || matches!((&y, &years), (Ok(Some(y)), Some(r)) if r.contains(y));
-            println!("{} {artist} – {title}: {y:?}, expected {years:?}", if good { "ok   " } else { "WRONG" });
-            wrong += u32::from(!good);
-        }
-        assert_eq!(wrong, 0);
+    fn live_picture() {
+        let id = search("Survivor", "Eye of the Tiger", 1, 0).unwrap()[0].id.clone();
+        let data = picture(&format!("{COVERS}/{id}/front-500")).unwrap();
+        let p = crate::cover::prepare(data, 300).unwrap();
+        println!("{} bytes", p.data.len());
+        assert!(p.data.len() > 1000);
+        assert!(picture("https://coverartarchive.org/release/00000000-0000-0000-0000-000000000000/front-500").is_err());
     }
 
     fn look_up(artist: &str, title: &str, year: u32, album: &str) {

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::time::Instant;
 
 use eframe::egui;
 
@@ -21,7 +22,8 @@ use crate::settings::{self, Column, Settings};
 use crate::tags::{self, Changes, FileData, Pic, Sync, WriteSettings};
 use crate::vars::{self, ForName, Source};
 use crate::undo::Undo;
-use crate::{clip, convert, cover, dup, quiz, text};
+use crate::offers::{self, Extra};
+use crate::{clip, convert, cover, dup, mask, quiz, text};
 
 #[derive(Clone)]
 pub enum PicChange {
@@ -74,11 +76,13 @@ pub struct Row {
     pub result: Option<Result<String, String>>,
     /// What the services say about artist, title and year.
     pub check: Option<Check>,
+    /// Proposals for genre, film, album and cover.
+    pub extras: [Option<Extra>; offers::COUNT],
 }
 
 impl Row {
     pub fn new(data: FileData) -> Self {
-        Row { values: data.values.clone(), user: data.user.clone(), pics: None, name: None, skip: false, counter: String::new(), result: None, picked: Vec::new(), check: None, data }
+        Row { values: data.values.clone(), user: data.user.clone(), pics: None, name: None, skip: false, counter: String::new(), result: None, picked: Vec::new(), check: None, extras: Default::default(), data }
     }
 
     pub fn tags_changed(&self) -> bool {
@@ -196,25 +200,13 @@ impl Row {
             self.values[fields::ORIGINAL_YEAR] = a.year().to_string();
         }
         // These would still belong to the sampler. Empty fields stay empty.
-        let track = a.track.map(|(n, all)| format!("{n}/{all}")).unwrap_or_default();
+        let track = a.track.map(|(n, all)| if all == 0 { n.to_string() } else { format!("{n}/{all}") }).unwrap_or_default();
         for (f, v) in [(fields::TRACK, track), (fields::DISC, a.disc.to_string()), (fields::ALBUM_ARTIST, a.artist.clone())] {
             if !self.values[f].is_empty() {
                 self.values[f] = v;
             }
         }
         self.result = None;
-    }
-
-    /// Takes the year of the first release if it is earlier than the known one.
-    /// "Year" keeps the date of the album; the earlier one goes to "Original year".
-    pub fn take_first_year(&mut self, found: u32) -> bool {
-        if self.year().parse::<u32>().is_ok_and(|now| now <= found) {
-            return false;
-        }
-        let empty = self.values[fields::YEAR].trim().is_empty() && self.year_field() == fields::YEAR;
-        self.values[if empty { fields::YEAR } else { fields::ORIGINAL_YEAR }] = found.to_string();
-        self.result = None;
-        true
     }
 }
 
@@ -251,9 +243,8 @@ pub enum Msg {
     Progress(usize, usize),
     Note(String),
     Status(String),
-    /// Song and the year of its first release.
-    FirstYear(PathBuf, u32),
-    Genre(PathBuf, &'static str),
+    /// What is being done right now; `true` if it takes the place of the line before.
+    Doing(String, bool),
     Scanned(Vec<FileData>),
     Updated(usize, Result<Box<FileData>, String>, Option<(PathBuf, PathBuf)>),
     /// A file that is not in the list looks as before.
@@ -273,7 +264,10 @@ pub enum Msg {
     /// What a song was released on.
     Records(PathBuf, Result<online::Records, String>),
     Article(PathBuf, Result<Option<online::Article>, String>),
-    Checked(PathBuf, Box<Check>),
+    /// The verdict, if it was asked for, and proposals for further fields.
+    Checked(PathBuf, Option<Box<Check>>, Vec<(usize, Extra)>),
+    /// A cover somebody proposed, with its link.
+    Picture(PathBuf, String, Result<Pic, String>),
 }
 
 /// The window with the verdicts on some songs.
@@ -282,7 +276,7 @@ pub struct CheckView {
     pub paths: Vec<PathBuf>,
     /// Hides the songs that are fine.
     pub only_open: bool,
-    /// Song, value (artist, title, year) and text while it is typed.
+    /// Song, value (artist, title, year, genre, film) and text while it is typed.
     pub editing: Option<(PathBuf, usize, String)>,
 }
 
@@ -334,6 +328,8 @@ pub struct Job {
     pub cancel: Arc<AtomicBool>,
     pub done: usize,
     pub total: usize,
+    /// What it is doing, and since when.
+    pub doing: Option<(String, Instant)>,
 }
 
 pub fn start(ctx: &egui::Context, title: &'static str, work: impl FnOnce(Worker) + Send + 'static) -> Job {
@@ -343,10 +339,14 @@ pub fn start(ctx: &egui::Context, title: &'static str, work: impl FnOnce(Worker)
     std::thread::spawn(move || {
         let ctx = w.ctx.clone();
         online::stop_with(w.cancel.clone());
+        let teller = w.clone();
+        online::tell_with(Some(Box::new(move |line, instead| teller.send(Msg::Doing(format!("    {line}"), instead)))));
         work(w);
+        // Or the window would wait for more.
+        online::tell_with(None);
         ctx.request_repaint();
     });
-    Job { title, rx, cancel, done: 0, total: 0 }
+    Job { title, rx, cancel, done: 0, total: 0, doing: None }
 }
 
 /// Reads many files with a few threads and hands them over in the original order.
@@ -403,8 +403,7 @@ pub fn natural(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-fn collect(folder: &Path, deep: bool, file_type: usize, masks: &str) -> Vec<PathBuf> {
-    let masks: Vec<&str> = masks.split(';').map(str::trim).filter(|m| !m.is_empty()).collect();
+fn collect(folder: &Path, deep: bool, file_type: usize, wanted: &str) -> Vec<PathBuf> {
     let types = file_type.checked_sub(1).map(|n| tags::TYPES[n].1);
     let mut v: Vec<PathBuf> = walkdir::WalkDir::new(folder)
         .follow_links(true)
@@ -416,7 +415,7 @@ fn collect(folder: &Path, deep: bool, file_type: usize, masks: &str) -> Vec<Path
         .filter(|p| tags::is_audio(p) && types.is_none_or(|t| t.contains(&tags::extension(p).as_str())))
         .filter(|p| {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            !name.starts_with(".consigliere-") && (masks.is_empty() || masks.iter().any(|m| text::wildcard(m, &name)))
+            !name.starts_with(".consigliere-") && mask::matches(wanted, &name)
         })
         .collect();
     v.sort_by_cached_key(|p| p.clone());
@@ -431,6 +430,19 @@ fn albums_in(folder: &Path) -> usize {
 }
 
 // ------------------------------------------------------------ state
+
+/// Columns of the list of excerpts that can be sorted.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ClipColumn {
+    On,
+    Start,
+    Length,
+    Total,
+    Year,
+    Field(usize),
+    Source,
+    Target,
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
@@ -662,8 +674,14 @@ pub struct App {
     pub scroll_to: Option<usize>,
     pub row_mode: bool,
     pub sort: Option<(usize, bool)>,
+    /// The same for the list of excerpts, which has columns of its own.
+    pub clip_sort: Option<(ClipColumn, bool)>,
+    /// The file mask the list was read with.
+    pub mask_used: String,
     pub job: Option<Job>,
     pub net: Option<Job>,
+    /// What the check of the songs has done so far, line by line.
+    pub trail: Vec<String>,
     pub status: String,
     pub log: Vec<String>,
     pub log_unread: bool,
@@ -737,8 +755,11 @@ impl App {
             scroll_to: None,
             row_mode: true,
             sort: None,
+            clip_sort: None,
+            mask_used: String::new(),
             job: None,
             net: None,
+            trail: Vec::new(),
             status: tr("Bereit", "Ready").into(),
             log: Vec::new(),
             log_unread: false,
@@ -901,6 +922,7 @@ impl App {
         self.editing = None;
         self.editor = None;
         self.sort = None;
+        self.clip_sort = None;
         self.quick = None;
         self.number_rows();
     }
@@ -946,6 +968,7 @@ impl App {
         let folder = self.s.folder.clone();
         let (deep, kind, mask) = (self.s.sub_folders, self.s.file_type, self.s.mask.clone());
         self.set_rows(Vec::new());
+        self.mask_used.clone_from(&mask);
         self.scan_paths(ctx, move || collect(&folder, deep, kind, &mask), true);
     }
 
@@ -1273,7 +1296,7 @@ impl App {
         let d = &row.data;
         match c {
             Column::Skip | Column::Vbr => String::new(),
-            Column::Check => row.check_state().map_or("", |s| s.name()).into(),
+            Column::Check => row.verdict().map_or("", |s| s.name()).into(),
             Column::Name => d.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             Column::NewName => new_name(row, &self.s),
             Column::Result => match &row.result {
@@ -1306,24 +1329,53 @@ impl App {
         self.editor = None;
         let up = !matches!(self.sort, Some((c, true)) if c == col);
         let Some(c) = self.s.columns.get(col).cloned() else { return };
-        let mut keyed: Vec<(String, Row)> = std::mem::take(&mut self.rows)
-            .into_iter()
-            .map(|r| {
-                let key = match c {
-                    Column::Skip => u8::from(r.skip).to_string(),
-                    Column::Vbr => u8::from(r.data.audio.vbr).to_string(),
-                    Column::Size => r.data.size.to_string(),
-                    Column::TagSize => r.data.tag_size.to_string(),
-                    Column::Duration => r.data.audio.ms.to_string(),
-                    _ => self.cell_text(&r, &c),
-                };
-                (key, r)
-            })
-            .collect();
+        self.reorder(up, |a, r| match c {
+            Column::Skip => u8::from(r.skip).to_string(),
+            Column::Vbr => u8::from(r.data.audio.vbr).to_string(),
+            Column::Size => r.data.size.to_string(),
+            Column::TagSize => r.data.tag_size.to_string(),
+            Column::Duration => r.data.audio.ms.to_string(),
+            _ => a.cell_text(r, &c),
+        });
+        self.sort = Some((col, up));
+    }
+
+    /// Sorts by a column of the list of excerpts; the second click turns the order round.
+    pub fn sort_clips_by(&mut self, c: ClipColumn) {
+        self.finish_edit();
+        self.editor = None;
+        let up = !matches!(self.clip_sort, Some((old, true)) if old == c);
+        self.reorder(up, |a, r| {
+            let mark = a.clips.get(&r.data.path);
+            match c {
+                // The first click brings the checked ones to the top.
+                ClipColumn::On => u8::from(!a.clip_on(r)).to_string(),
+                ClipColumn::Start => a.clip_window(r).0.to_string(),
+                ClipColumn::Length => mark.and_then(|m| m.seconds).unwrap_or(a.s.clips.seconds).to_string(),
+                ClipColumn::Total => r.data.audio.ms.to_string(),
+                ClipColumn::Year => r.year().to_string(),
+                ClipColumn::Field(f) => r.values[f].clone(),
+                ClipColumn::Source => r.data.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                ClipColumn::Target => match mark.and_then(|m| m.result.as_ref()) {
+                    Some(Ok(p)) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    Some(Err(e)) => e.clone(),
+                    None if a.s.clips.online => quiz::id_of(&r.data.user).ok().flatten().unwrap_or_default(),
+                    None => String::new(),
+                },
+            }
+        });
+        self.clip_sort = Some((c, up));
+    }
+
+    fn reorder(&mut self, up: bool, key: impl Fn(&App, &Row) -> String) {
+        let rows = std::mem::take(&mut self.rows);
+        let mut keyed: Vec<(String, Row)> = rows.into_iter().map(|r| (key(self, &r), r)).collect();
         keyed.sort_by(|a, b| if up { natural(&a.0, &b.0) } else { natural(&b.0, &a.0) });
         self.rows = keyed.into_iter().map(|(_, r)| r).collect();
         self.selected.clear();
-        self.sort = Some((col, up));
+        // Both lists show the same rows, but only one of them was sorted.
+        self.sort = None;
+        self.clip_sort = None;
         self.number_rows();
     }
 
@@ -2020,106 +2072,6 @@ impl App {
         self.status = format!("{n} {}", tr("Filme oder Serien am Albumnamen erkannt, bitte prüfen", "films or series recognised by the album name, please check"));
     }
 
-    /// Looks up when the checked songs were first released, and genres that are missing.
-    /// Nothing is written to the files yet.
-    pub fn find_details(&mut self, ctx: &egui::Context) {
-        if self.busy() {
-            return;
-        }
-        self.player = None;
-        let work: Vec<(PathBuf, String, String, Option<u32>, bool)> = self
-            .rows
-            .iter()
-            .filter(|r| self.clip_on(r))
-            .map(|r| (r.data.path.clone(), r.values[fields::ARTIST].clone(), r.values[fields::TITLE].clone(), r.year().parse().ok(), r.genre_missing()))
-            .collect();
-        self.job = Some(start(ctx, tr("Jahre und Genres suchen", "Looking up years and genres"), move |w| {
-            let total = work.len();
-            let mut known: HashMap<(String, String, Option<u32>), Option<u32>> = HashMap::new();
-            let mut genres: HashMap<String, Option<&'static str>> = HashMap::new();
-            let (mut checked, mut better, mut unknown, mut styled) = (0, 0, 0, 0);
-            let (mut failed, mut in_a_row) = (0, 0);
-            let mut trouble = None;
-            for (n, (path, artist, title, now, no_genre)) in work.into_iter().enumerate() {
-                if !w.step(n, total) {
-                    break;
-                }
-                let now = now.filter(|y| (1880..=2100).contains(y));
-                let key = (artist.clone(), title.clone(), now);
-                let genre = if !no_genre {
-                    Ok(None)
-                } else if let Some(g) = genres.get(&artist) {
-                    Ok(*g)
-                } else {
-                    online::genre(&artist).inspect(|g| {
-                        genres.insert(artist.clone(), *g);
-                    })
-                };
-                if let Ok(Some(g)) = genre {
-                    styled += 1;
-                    w.send(Msg::Genre(path.clone(), g));
-                }
-                let year = match known.get(&key) {
-                    Some(y) => Ok(*y),
-                    None => online::first_year(&artist, &title, now),
-                };
-                let found = match (year, genre) {
-                    (Ok(y), Ok(_)) => y,
-                    _ if w.cancelled() => break,
-                    (year, genre) => {
-                        // What did arrive is still used.
-                        if let Ok(Some(y)) = year {
-                            better += 1;
-                            w.send(Msg::FirstYear(path.clone(), y));
-                        }
-                        failed += 1;
-                        let e = year.err().or(genre.err()).unwrap_or_default();
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        w.send(Msg::Note(format!("{name}: {e}")));
-                        in_a_row += 1;
-                        if in_a_row == 3 {
-                            // The server cannot be reached; every further song would fail as well.
-                            trouble = Some(e);
-                            break;
-                        }
-                        continue;
-                    }
-                };
-                in_a_row = 0;
-                known.insert(key, found);
-                checked += 1;
-                match found {
-                    Some(y) => {
-                        better += 1;
-                        w.send(Msg::FirstYear(path, y));
-                    }
-                    // The known year stays; there is no earlier release.
-                    None if now.is_some() => {}
-                    None => {
-                        unknown += 1;
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        w.send(Msg::Note(format!("{}: {name}", tr("Erscheinungsjahr nicht gefunden", "First release not found"))));
-                    }
-                }
-            }
-            let mut text = format!(
-                "{checked} {} {total} {}, {better} {}, {styled} {}, {unknown} {}",
-                tr("von", "of"),
-                tr("Liedern geprüft", "songs checked"),
-                tr("Jahre ergänzt oder berichtigt", "years added or corrected"),
-                tr("Genres ergänzt", "genres added"),
-                tr("weiter ohne Jahr", "still without a year"),
-            );
-            if failed > 0 {
-                text += &format!(", {failed} {}", tr("ohne Antwort", "without an answer"));
-            }
-            if let Some(e) = trouble {
-                text = format!("{}: {e} ({text})", tr("Suche abgebrochen", "Search stopped"));
-            }
-            w.send(Msg::Status(text));
-        }));
-    }
-
     /// Where the excerpt of this row starts and how long it is, in seconds.
     pub fn clip_window(&self, row: &Row) -> (f64, f64) {
         let own = self.clips.get(&row.data.path);
@@ -2290,6 +2242,17 @@ impl App {
             for _ in 0..200 {
                 match job.rx.try_recv() {
                     Ok(Msg::Progress(d, t)) => (job.done, job.total) = (d, t),
+                    Ok(Msg::Doing(line, instead)) => {
+                        if main {
+                            self.trail.truncate(self.trail.len() - usize::from(instead && !self.trail.is_empty()));
+                            // Nobody reads further back.
+                            if self.trail.len() >= 2000 {
+                                self.trail.drain(..1000);
+                            }
+                            self.trail.push(line.clone());
+                        }
+                        job.doing = Some((line.trim().to_string(), Instant::now()));
+                    }
                     Ok(m) => self.handle(m),
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -2330,7 +2293,7 @@ impl App {
 
     fn handle(&mut self, m: Msg) {
         match m {
-            Msg::Progress(..) => {}
+            Msg::Progress(..) | Msg::Doing(..) => {}
             Msg::Note(n) => self.note(n),
             Msg::Scanned(f) => {
                 let before = self.rows.len();
@@ -2347,9 +2310,9 @@ impl App {
                         if self.s.library_follow {
                             self.lib.follow(&old, &data);
                         }
-                        let (skip, check) = (row.skip, row.check.take());
+                        let (skip, check, extras) = (row.skip, row.check.take(), std::mem::take(&mut row.extras));
                         *row = Row::new(*data);
-                        (row.skip, row.check) = (skip, check);
+                        (row.skip, row.check, row.extras) = (skip, check, extras);
                         row.result = Some(Ok("OK".into()));
                     }
                     Err(e) => {
@@ -2446,21 +2409,6 @@ impl App {
                 self.quick = None;
             }
             Msg::Status(t) => self.status = t,
-            Msg::Genre(p, genre) => {
-                if let Some(row) = self.rows.iter_mut().find(|r| r.data.path == p) {
-                    row.values[fields::GENRE] = genre.into();
-                    row.result = None;
-                }
-            }
-            Msg::FirstYear(p, year) => {
-                let Some(row) = self.rows.iter_mut().find(|r| r.data.path == p) else { return };
-                let before = row.year().to_string();
-                if row.take_first_year(year) {
-                    let song = format!("{} – {}", row.values[fields::ARTIST], row.values[fields::TITLE]);
-                    let before = if before.is_empty() { tr("ohne Jahr", "no year").to_string() } else { before };
-                    self.note(format!("{song}: {before} → {year}"));
-                }
-            }
             Msg::Imported(f) => self.lib.put(f),
             Msg::Missing(gone) => {
                 self.status = format!("{} {}", gone.len(), tr("fehlende Dateien aus der Bibliothek entfernt", "missing files removed from the library"));
@@ -2489,9 +2437,20 @@ impl App {
                     l.article = Some(r);
                 }
             }
-            Msg::Checked(p, c) => {
+            Msg::Picture(p, link, r) => self.picture_loaded(p, &link, r),
+            Msg::Checked(p, c, extras) => {
                 if let Some(row) = self.rows.iter_mut().find(|r| r.data.path == p) {
-                    row.check = Some(*c);
+                    if let Some(c) = c {
+                        row.check = Some(*c);
+                    }
+                    for (which, e) in extras {
+                        // An older proposal is better than none.
+                        if !e.offers.is_empty() || row.offers(which).is_empty() {
+                            row.extras[which] = Some(e);
+                        } else if let Some(old) = &mut row.extras[which] {
+                            old.searched |= e.searched;
+                        }
+                    }
                     self.show_ideas(0, Some(&p));
                 }
             }
@@ -2580,27 +2539,6 @@ pub mod tests {
         assert_eq!(new_path(&r, &s), None);
         r.name = Some("Von Hand".into());
         assert_eq!(new_name(&r, &s), "Von Hand.mp3");
-    }
-
-    #[test]
-    fn only_an_earlier_year_is_taken() {
-        let row = |year: &str, original: &str| {
-            let mut d = crate::vars::tests::sample();
-            d.values[fields::YEAR] = year.into();
-            d.values[fields::ORIGINAL_YEAR] = original.into();
-            Row::new(d)
-        };
-        for (year, original, taken, want) in [
-            ("2004", "", true, ["2004", "1987"]),
-            ("", "", true, ["1987", ""]),
-            ("2004-05-01", "1999", true, ["2004-05-01", "1987"]),
-            ("1987", "", false, ["1987", ""]),
-            ("2004", "1985", false, ["2004", "1985"]),
-        ] {
-            let mut r = row(year, original);
-            assert_eq!(r.take_first_year(1987), taken);
-            assert_eq!([&r.values[fields::YEAR], &r.values[fields::ORIGINAL_YEAR]], want);
-        }
     }
 
     #[test]
@@ -2933,9 +2871,9 @@ pub mod tests {
         let (ctx, mut a) = app_in(&dir);
         let path = a.rows[0].data.path.clone();
         (a.rows[0].values[fields::ARTIST], a.rows[0].values[fields::TITLE]) = ("Alt".into(), "Lied".into());
-        let finding = crate::check::Finding { known: true, proposals: [Some("Vorschlag".into()), None, Some("1951".into())], sources: Vec::new() };
+        let finding = crate::check::Finding { known: true, proposals: [Some("Vorschlag".into()), None, Some("1951".into())], ..Default::default() };
         a.rows[0].check = Some(Check { asked: a.rows[0].check_values(), answer: Ok(finding), kept: None });
-        (0..3).for_each(|f| a.rows[0].take_proposal(f));
+        (0..3).for_each(|f| a.rows[0].take_proposal(f, 0));
         assert_ne!(tags::read(&path).unwrap().values[fields::ARTIST], "Vorschlag");
         a.save(&ctx, What::Tags);
         wait(&mut a);
@@ -2972,9 +2910,15 @@ pub mod tests {
             draw(&mut a);
         }
         a.rows[0].values[fields::TITLE] = "neu".into();
-        let finding = crate::check::Finding { known: true, proposals: [Some("x".into()), None, Some("1982".into())], sources: vec![("a".into(), "u".into())] };
+        let finding = crate::check::Finding { known: true, proposals: [Some("x".into()), None, Some("1982".into())], others: [vec![], vec![], vec!["1983".into()]], sources: vec![("a".into(), "u".into())] };
         for (i, answer) in [Ok(finding), Err("weg".to_string()), Ok(Default::default())].into_iter().enumerate() {
             a.rows[i].check = Some(Check { asked: a.rows[i].check_values(), answer, kept: None });
+        }
+        a.trail = vec!["1/3  x".into(), "    y".into()];
+        let offers = [offers::Offer::Text("Rock".into()), offers::Offer::Text("Film".into()), offers::Offer::Album(Default::default()), offers::Offer::Cover { link: "https://x".into(), picture: Some(Err("weg".into())) }];
+        for (which, offer) in offers.into_iter().enumerate() {
+            let [artist, title, _] = a.rows[0].check_values();
+            a.rows[0].add_offer(which, offer, [artist, title], ("a".into(), "u".into()));
         }
         for tab in 0..7 {
             a.open_editor(0, tab);

@@ -1,4 +1,4 @@
-//! Window with the verdicts on artist, title and year, and the proposals to take over.
+//! Window to find and check details of songs, and to take over the proposals.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -10,18 +10,23 @@ use super::colors;
 use crate::app::{App, CheckView, Dialog, Row};
 use crate::check::State;
 use crate::i18n::tr;
+use crate::offers::{self, Offer};
 
 pub fn state_color(s: State) -> Color32 {
     match s {
         State::Fits => colors::good(),
         State::Doubt => colors::bad(),
+        State::Offer => colors::changed(),
         _ => colors::text(),
     }
 }
 
 enum Act {
-    Take(usize, usize),
+    /// Song, value and which of its proposals.
+    Take(usize, usize, usize),
     Keep(usize),
+    /// Loads the proposed cover.
+    Show(usize),
     Edit(usize, usize),
     /// The typing is over; `false` drops the text.
     Typed(usize, bool),
@@ -29,19 +34,39 @@ enum Act {
     Browse(String),
 }
 
-/// The present value and below it the proposal, which can be clicked.
-fn value(ui: &mut Ui, now: &str, proposal: Option<&str>, free: bool) -> bool {
-    let mut clicked = false;
+/// The present value and below it the proposals. Returns the one that was clicked.
+fn value(ui: &mut Ui, now: &str, needed: bool, proposals: &[String], hint: &str, free: bool) -> Option<usize> {
+    let mut clicked = None;
     ui.vertical(|ui| {
         ui.add_space(2.0);
-        let t = if now.is_empty() { RichText::new(tr("fehlt", "missing")).color(colors::bad()) } else { RichText::new(now) };
-        ui.add(egui::Label::new(t).truncate().selectable(false).sense(egui::Sense::hover())).on_hover_text(format!("{now}\n{}", tr("Doppelklick: ändern", "Double click: edit")));
-        if let Some(p) = proposal {
+        let t = match now {
+            "" if needed => RichText::new(tr("fehlt", "missing")).color(colors::bad()),
+            "" => RichText::new("–").color(colors::faint()),
+            _ => RichText::new(now),
+        };
+        ui.add(egui::Label::new(t).truncate().selectable(false).sense(egui::Sense::hover())).on_hover_text(format!("{now}\n{hint}").trim());
+        for (n, p) in proposals.iter().take(MOST).enumerate() {
             let button = egui::Button::new(RichText::new(format!("→ {p}")).strong()).small().truncate();
-            clicked = ui.add_enabled(free, button).on_hover_text(format!("{}: {p}", tr("Übernehmen", "Take over"))).clicked();
+            if ui.add_enabled(free, button).on_hover_text(format!("{}: {p}", tr("Übernehmen", "Take over"))).clicked() {
+                clicked = Some(n);
+            }
         }
     });
     clicked
+}
+
+/// Genre, film and album have this place among the values of a row.
+const EXTRA: usize = 3;
+/// Proposals shown for one value, and covers.
+const MOST: usize = 4;
+const MOST_COVERS: usize = 3;
+
+/// All proposals and sources must fit in.
+fn height(row: &Row) -> f32 {
+    let sources = row.check.as_ref().and_then(|c| c.answer.as_ref().ok()).map_or(0, |f| f.sources.len()) + row.extra_sources().len();
+    let texts = row.proposals().iter().map(Vec::len).chain((0..offers::COVER).map(|w| row.offers(w).len())).max().unwrap_or(0).min(MOST);
+    let covers = row.offers(offers::COVER).len().min(MOST_COVERS);
+    (28.0 + 22.0 * texts as f32).max(4.0 + 48.0 * covers as f32).max(6.0 + 14.5 * sources.min(8) as f32).max(50.0)
 }
 
 impl App {
@@ -57,23 +82,33 @@ impl App {
         let free = !self.busy();
         let places: HashMap<_, _> = self.rows.iter().enumerate().map(|(i, r)| (&r.data.path, i)).collect();
         let mut list: Vec<usize> = v.paths.iter().filter_map(|p| places.get(p).copied()).collect();
-        let states: HashMap<usize, Option<State>> = list.iter().map(|&i| (i, self.rows[i].check_state())).collect();
+        let states: HashMap<usize, Option<State>> = list.iter().map(|&i| (i, self.rows[i].verdict())).collect();
         let count = |s: State| states.values().filter(|x| **x == Some(s)).count();
-        let total = list.len();
-        let proposed: Vec<usize> = list.iter().copied().filter(|i| states[i] == Some(State::Doubt)).collect();
+        // Covers that nobody has seen yet are not taken over with the others.
+        let ready = |r: &Row| r.check_state() == Some(State::Doubt) || (0..offers::COVER).any(|w| !r.offers(w).is_empty()) || r.seen_cover().is_some();
+        let proposed: Vec<usize> = list.iter().copied().filter(|&i| ready(&self.rows[i])).collect();
+        let unseen: Vec<usize> = list.iter().copied().filter(|&i| self.rows[i].unseen_covers().next().is_some()).collect();
+        let (open, all) = (self.to_check(&list, false), self.to_check(&list, true));
 
         if v.only_open {
             list.retain(|i| states[i] != Some(State::Fits));
         }
         let hint = tr(
-            "Vergleicht Künstler, Titel und das Jahr der ersten Veröffentlichung mit MusicBrainz, bei Zweifeln auch mit Wikipedia. Gesendet werden nur Künstler und Titel. Je Lied dauert es einige Sekunden, bei überlastetem Dienst auch eine halbe Minute.",
-            "Compares artist, title and the year of the first release with MusicBrainz, and with Wikipedia in case of doubt. Only artist and title are sent. Each song takes a few seconds, up to half a minute if the service is busy.",
+            "Es wird nichts überschrieben: Alles Gefundene steht als Vorschlag unter dem jetzigen Wert. Künstler, Titel und das Jahr der ersten Veröffentlichung werden mit MusicBrainz verglichen, bei Zweifeln auch mit Wikipedia. Genre und Film/Serie werden nur gesucht, wo sie fehlen. Gesendet werden nur Künstler und Titel.",
+            "Nothing is overwritten: everything found is shown as a proposal below the present value. Artist, title and the year of the first release are compared with MusicBrainz, and with Wikipedia in case of doubt. Genre and film/series are looked up only where they are missing. Only artist and title are sent.",
         );
         ui.add(egui::Label::new(RichText::new(hint).weak()).wrap());
         ui.horizontal(|ui| {
-            let open = states.values().filter(|s| s.is_none_or(State::open)).count();
-            let (name, n) = if open == 0 { (tr("Alle noch einmal prüfen", "Check all again"), total) } else { (tr("Prüfen", "Check"), open) };
-            if ui.add_enabled(free && total > 0, egui::Button::new(format!("▶ {name} ({n})"))).clicked() {
+            ui.add_enabled_ui(free, |ui| {
+                ui.label(tr("Suchen nach:", "Look for:"));
+                let p = &mut self.s.look_for;
+                ui.checkbox(&mut p.names, tr("Künstler, Titel und Jahr", "Artist, title and year"));
+                ui.checkbox(&mut p.genre, "Genre").on_hover_text(tr("Die Musikrichtung des Künstlers, nur wo das Feld leer ist", "The style of the artist, only where the field is empty"));
+                let hint = tr("Am Albumnamen oder an einem Soundtrack der ersten beiden Jahre erkannt, nur wo das Feld leer ist", "Recognised by the album or by a soundtrack of the first two years, only where the field is empty");
+                ui.checkbox(&mut p.film, tr("Film/Serie", "Film/series")).on_hover_text(hint);
+            });
+            let (name, n) = if open == 0 { (tr("Noch einmal suchen", "Search again"), all) } else { (tr("Suchen und prüfen", "Find and check"), open) };
+            if ui.add_enabled(free && n > 0, egui::Button::new(format!("▶ {name} ({n})"))).clicked() {
                 self.check_songs(&ctx, &v.paths);
             }
             if let Some(j) = &self.job {
@@ -83,8 +118,10 @@ impl App {
                     j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
+        });
+        ui.horizontal(|ui| {
             ui.checkbox(&mut v.only_open, tr("Passende ausblenden", "Hide those that fit"));
-            for s in [State::Fits, State::Doubt, State::Unknown, State::Failed, State::Changed, State::Incomplete] {
+            for s in [State::Fits, State::Offer, State::Doubt, State::Unknown, State::Failed, State::Changed, State::Incomplete] {
                 let n = count(s);
                 if n > 0 {
                     ui.label(RichText::new(format!("{n} {}", s.name())).color(state_color(s)));
@@ -94,8 +131,8 @@ impl App {
         let mut connect = false;
         ui.horizontal(|ui| {
             let hint = tr(
-                "Claude darf dann diese Lieder ansehen und Angaben und Wissenswertes vorschlagen: Dateiname, Künstler, Titel, Jahr, Album, Ergebnis der Prüfung und deine Infos. Die Musik selbst bekommt Claude nicht. Was du davon übernimmst, entscheidest du.",
-                "Claude may then see these songs and propose details and facts: filename, artist, title, year, album, verdict and your facts. Claude does not get the music. You decide what to take over.",
+                "Claude darf dann diese Lieder ansehen und Angaben, Titelbilder und Wissenswertes vorschlagen: Dateiname, Künstler, Titel, Jahr, Album, Genre, Film/Serie, ob ein Titelbild da ist, Ergebnis der Prüfung und deine Infos. Die Musik selbst bekommt Claude nicht. Was du davon übernimmst, entscheidest du.",
+                "Claude may then see these songs and propose details, covers and facts: filename, artist, title, year, album, genre, film/series, whether there is a cover, verdict and your facts. Claude does not get the music. You decide what to take over.",
             );
             let button = egui::Button::new(format!("💬 {} ({})", tr("Für Claude freigeben", "Hand to Claude"), list.len()));
             if ui.add_enabled(free && !list.is_empty(), button).on_hover_text(hint).clicked() {
@@ -110,6 +147,16 @@ impl App {
                     self.stop_sharing();
                 }
             }
+            if !unseen.is_empty() {
+                let hint = tr("Lädt die Bilder, die Claude vorschlägt, zum Ansehen aus dem Internet", "Loads the pictures Claude proposes from the internet to look at");
+                let t = format!("{} ({})", tr("Titelbilder ansehen", "Look at covers"), unseen.len());
+                if ui.add_enabled(!self.loading_covers(), egui::Button::new(t)).on_hover_text(hint).clicked() {
+                    self.load_covers(&ctx, &unseen);
+                }
+            }
+            if self.loading_covers() {
+                ui.spinner();
+            }
             let n = self.share.waiting_facts();
             if n > 0 {
                 let t = tr("Neue Infos: # (💡 neben dem Lied)", "New facts: # (💡 next to the song)").replace('#', &n.to_string());
@@ -120,9 +167,15 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let t = format!("{} ({})", tr("Alle Vorschläge übernehmen", "Take over all proposals"), proposed.len());
-                if ui.add_enabled(free && !proposed.is_empty(), egui::Button::new(t)).clicked() {
+                let hint = tr("Zahl der Lieder mit Vorschlägen. Gibt es mehrere, zählt der oberste. Titelbilder nur, wenn sie schon zu sehen sind.", "Number of songs with proposals. If there are several, the first one counts. Covers only if they are shown already.");
+                if ui.add_enabled(free && !proposed.is_empty(), egui::Button::new(t)).on_hover_text(hint).clicked() {
                     for &i in &proposed {
-                        (0..3).for_each(|f| self.rows[i].take_proposal(f));
+                        let r = &mut self.rows[i];
+                        (0..3).for_each(|f| r.take_proposal(f, 0));
+                        (0..offers::COVER).for_each(|w| r.take_offer(w, 0));
+                        if let Some(n) = r.seen_cover() {
+                            r.take_offer(offers::COVER, n);
+                        }
                         self.decided(i);
                     }
                 }
@@ -130,21 +183,39 @@ impl App {
                     stay = false;
                 }
                 let t = tr(
-                    "Doppelklick auf Künstler, Titel oder Jahr ändert den Wert. In die Dateien kommt alles erst mit „Aktualisieren“ (F8). Ein anderes Jahr wird als Originaljahr eingetragen, das Jahr des Albums bleibt.",
-                    "Double click artist, title or year to edit. \"Update\" (F8) writes to the files. Another year is entered as original year, the year of the album stays.",
+                    "Doppelklick auf Künstler, Titel, Jahr, Genre oder Film ändert den Wert. In die Dateien kommt alles erst mit „Aktualisieren“ (F8). Ein anderes Jahr wird als Originaljahr eingetragen, das Jahr des Albums bleibt.",
+                    "Double click artist, title, year, genre or film to edit. \"Update\" (F8) writes to the files. Another year is entered as original year, the year of the album stays.",
                 );
                 ui.add(egui::Label::new(RichText::new(t).size(11.5).weak()).wrap());
             });
         });
+        self.trail_view(ui);
+        let mut covers: HashMap<String, egui::TextureHandle> = HashMap::new();
+        for &i in &list {
+            for o in self.rows[i].offers(offers::COVER).to_vec() {
+                if let Offer::Cover { link, picture: Some(Ok(p)) } = o {
+                    covers.extend(self.texture(&ctx, &format!("offer {link}"), &p.data).map(|t| (link, t)));
+                }
+            }
+        }
         let mut act = None;
         let facts = |r: &Row| self.share.facts(&r.data.path).len();
-        check_table(ui, &self.rows, &list, free, &facts, &mut v.editing, &mut act);
+        let look = Look { rows: &self.rows, list: &list, free, facts: &facts, covers: &covers, loading: self.loading_covers() };
+        egui::ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| {
+            ui.set_min_width(1090.0);
+            check_table(ui, look, &mut v.editing, &mut act);
+        });
         match act {
-            Some(Act::Take(i, f)) => {
-                self.rows[i].take_proposal(f);
+            Some(Act::Take(i, f, n)) => {
+                if f < EXTRA { self.rows[i].take_proposal(f, n) } else { self.rows[i].take_offer(f - EXTRA, n) }
                 self.decided(i);
             }
-            Some(Act::Edit(i, f)) => v.editing = Some((self.rows[i].data.path.clone(), f, self.rows[i].check_values()[f].clone())),
+            Some(Act::Show(i)) => self.load_covers(&ctx, &[i]),
+            Some(Act::Edit(i, f)) => {
+                let r = &self.rows[i];
+                let now = if f < EXTRA { r.check_values()[f].clone() } else { r.present(f - EXTRA).to_string() };
+                v.editing = Some((r.data.path.clone(), f, now));
+            }
             Some(Act::Typed(i, keep)) => {
                 if let Some((_, f, text)) = v.editing.take().filter(|_| keep) {
                     if !self.rows[i].type_value(f, &text) {
@@ -169,6 +240,42 @@ impl App {
             self.dialog = Some(Dialog::Claude(Some(std::mem::take(v))));
         }
         stay
+    }
+
+    /// What the search is doing and has done, so that nobody takes waiting for a crash.
+    fn trail_view(&mut self, ui: &mut Ui) {
+        if self.trail.is_empty() {
+            return;
+        }
+        let mut hide = false;
+        egui::Panel::bottom("check trail").resizable(true).default_size(120.0).size_range(70.0..=300.0).show(ui, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                match self.job.as_ref().and_then(|j| j.doing.as_ref()) {
+                    Some((doing, since)) => {
+                        ui.spinner();
+                        ui.strong(doing);
+                        ui.label(RichText::new(format!("{} {} s", tr("seit", "for"), since.elapsed().as_secs())).weak());
+                        // The seconds go on while nothing else happens.
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                    }
+                    None => {
+                        ui.strong(tr("Verlauf der Suche", "Course of the search"));
+                        hide = ui.small_button(tr("Ausblenden", "Hide")).clicked();
+                    }
+                }
+            });
+            let font = egui::TextStyle::Small.resolve(ui.style());
+            let height = ui.fonts_mut(|f| f.row_height(&font));
+            egui::ScrollArea::vertical().id_salt("trail").auto_shrink(false).stick_to_bottom(true).show_rows(ui, height, self.trail.len(), |ui, rows| {
+                for line in &self.trail[rows] {
+                    ui.add(egui::Label::new(RichText::new(line).font(font.clone())).truncate());
+                }
+            });
+        });
+        if hide {
+            self.trail.clear();
+        }
     }
 }
 
@@ -201,8 +308,8 @@ pub fn connect(ui: &mut Ui) -> bool {
     });
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         let t = tr(
-            "Einmal einrichten, dann kann Claude die Lieder sehen, die du unter „Angaben prüfen“ freigibst, und Vorschläge machen. Nötig ist Claude Code oder die Claude-App auf diesem Rechner; die Angaben zu den Liedern gehen dabei an Anthropic.",
-            "Set it up once, then Claude can see the songs you hand over under \"Check details\" and make proposals. It needs Claude Code or the Claude app on this computer; the details of the songs are sent to Anthropic.",
+            "Einmal einrichten, dann kann Claude die Lieder sehen, die du unter „Angaben suchen und prüfen“ freigibst, und Vorschläge machen. Nötig ist Claude Code oder die Claude-App auf diesem Rechner; die Angaben zu den Liedern gehen dabei an Anthropic.",
+            "Set it up once, then Claude can see the songs you hand over under \"Find and check details\" and make proposals. It needs Claude Code or the Claude app on this computer; the details of the songs are sent to Anthropic.",
         );
         ui.add(egui::Label::new(t).wrap());
         ui.add_space(8.0);
@@ -211,90 +318,175 @@ pub fn connect(ui: &mut Ui) -> bool {
         let t = tr("Oder in der Claude-App unter Einstellungen → Entwickler → Konfiguration bearbeiten eintragen und die App neu starten:", "Or enter this in the Claude app under Settings → Developer → Edit config, and restart the app:");
         part(ui, tr("1b. Claude-App", "1b. Claude app"), t, &format!("{json:#}"));
         let ask = tr(
-            "Sieh dir die Lieder an, die ich in Consigliere freigegeben habe. Prüfe Künstler, Titel und Jahr der unklaren und schlage zu jedem Lied ein bis zwei interessante Infos vor.",
-            "Look at the songs I have handed over in Consigliere. Check artist, title and year of the unclear ones and propose one or two interesting facts for every song.",
+            "Sieh dir die Lieder an, die ich in Consigliere freigegeben habe. Prüfe Künstler, Titel und Jahr der unklaren. Schlage Kategorien, Film oder Serie, das Originalalbum und Titelbilder vor, wo sie fehlen oder von einem Sampler stammen, und zu jedem Lied ein bis zwei interessante Infos.",
+            "Look at the songs I have handed over in Consigliere. Check artist, title and year of the unclear ones. Propose categories, film or series, the original album and covers where they are missing or come from a sampler, and one or two interesting facts for every song.",
         );
         part(ui, tr("2. Claude bitten", "2. Ask Claude"), tr("Lieder freigeben, dann zum Beispiel:", "Hand over songs, then for example:"), ask);
     });
     stay
 }
 
-fn check_table(ui: &mut Ui, rows: &[Row], list: &[usize], free: bool, facts: &dyn Fn(&Row) -> usize, editing: &mut Option<(PathBuf, usize, String)>, act: &mut Option<Act>) {
+/// What the table shows.
+struct Look<'a> {
+    rows: &'a [Row],
+    list: &'a [usize],
+    free: bool,
+    facts: &'a dyn Fn(&Row) -> usize,
+    /// Loaded pictures by their link.
+    covers: &'a HashMap<String, egui::TextureHandle>,
+    loading: bool,
+}
+
+/// A value while it is typed. Returns whether to keep it when the typing is over.
+fn typing(ui: &mut Ui, id: egui::Id, text: &mut String) -> Option<bool> {
+    let new = ui.memory(|m| !m.has_focus(id)) && ui.ctx().read_response(id).is_none();
+    let r = ui.add(egui::TextEdit::singleline(text).id(id).desired_width(ui.available_width() - 8.0));
+    if new {
+        r.request_focus();
+    } else if r.lost_focus() {
+        return Some(!ui.input(|i| i.key_pressed(egui::Key::Escape)));
+    }
+    None
+}
+
+enum Pressed {
+    Take(usize),
+    Load,
+}
+
+fn cover_cell(ui: &mut Ui, row: &Row, pictures: &HashMap<String, egui::TextureHandle>, free: bool, loading: bool) -> Option<Pressed> {
+    let has = row.data.pictures > 0 || row.pics.is_some();
+    let now = if has { tr("Das Lied hat schon ein Titelbild.", "The song has a cover already.") } else { tr("Das Lied hat noch kein Titelbild.", "The song has no cover yet.") };
+    let offers = row.offers(offers::COVER);
+    if offers.is_empty() {
+        ui.label(RichText::new(if has { "✔" } else { "–" }).color(colors::faint())).on_hover_text(now);
+        return None;
+    }
+    let mut pressed = None;
+    ui.vertical(|ui| {
+        ui.add_space(2.0);
+        for (n, o) in offers.iter().take(MOST_COVERS).enumerate() {
+            let Offer::Cover { link, picture } = o else { continue };
+            if let Some(t) = pictures.get(link) {
+                let button = egui::Button::image(egui::Image::new(t).fit_to_exact_size(egui::vec2(38.0, 38.0)));
+                let r = ui.add_enabled(free, button).on_hover_ui(|ui| {
+                    ui.add(egui::Image::new(t).max_size(egui::vec2(300.0, 300.0)));
+                    ui.label(tr("Anklicken übernimmt dieses Bild.", "Click to take over this picture."));
+                    ui.label(now);
+                });
+                if r.clicked() {
+                    pressed = Some(Pressed::Take(n));
+                }
+                continue;
+            }
+            let failed = picture.as_ref().and_then(|a| a.as_ref().err());
+            let hint = failed.map_or(tr("Lädt das vorgeschlagene Bild zum Ansehen", "Loads the proposed picture to look at").to_string(), |e| format!("{}: {e}", tr("Bild nicht geladen", "Picture not loaded")));
+            let t = RichText::new(tr("Bild?", "Cover?"));
+            let button = egui::Button::new(if failed.is_some() { t.color(colors::bad()) } else { t.strong() }).small();
+            if ui.add_enabled(!loading, button).on_hover_text(format!("{hint}\n{link}\n{now}")).clicked() {
+                pressed = Some(Pressed::Load);
+            }
+        }
+    });
+    pressed
+}
+
+fn check_table(ui: &mut Ui, look: Look, editing: &mut Option<(PathBuf, usize, String)>, act: &mut Option<Act>) {
+    let Look { rows, list, free, facts, covers, loading } = look;
+    let wide = |start: f32, least: f32| Width::initial(start).at_least(least).clip(true).resizable(true);
     TableBuilder::new(ui)
         .id_salt("checks")
         .striped(true)
         .auto_shrink(false)
         .sense(egui::Sense::click())
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .column(Width::exact(96.0))
-        .column(Width::initial(180.0).at_least(160.0).clip(true).resizable(true))
-        .column(Width::initial(220.0).at_least(200.0).clip(true).resizable(true))
+        .column(Width::exact(90.0))
+        .column(wide(140.0, 90.0))
+        .column(wide(170.0, 100.0))
         .column(Width::exact(62.0))
-        .column(Width::remainder().at_least(80.0).clip(true))
+        .column(wide(100.0, 70.0))
+        .column(wide(124.0, 80.0))
+        .column(wide(130.0, 80.0))
+        .column(Width::exact(52.0))
+        .column(Width::remainder().at_least(100.0).clip(true))
         .column(Width::exact(136.0))
         .header(20.0, |mut h| {
-            for t in [tr("Ergebnis", "Verdict"), tr("Künstler", "Artist"), tr("Titel", "Title"), tr("Jahr", "Year"), tr("Quelle", "Source"), ""] {
+            let [genre, film, album, _] = [0, 1, 2, 3].map(offers::name);
+            for t in [tr("Ergebnis", "Verdict"), tr("Künstler", "Artist"), tr("Titel", "Title"), tr("Jahr", "Year"), genre, film, album, tr("Bild", "Cover"), tr("Quelle", "Source"), ""] {
                 h.col(|ui| {
                     ui.strong(t);
                 });
             }
         })
         .body(|body| {
-            body.rows(50.0, list.len(), |mut line| {
+            body.heterogeneous_rows(list.iter().map(|&i| height(&rows[i])), |mut line| {
                 let i = list[line.index()];
                 let row = &rows[i];
-                let state = row.check_state();
+                let state = row.verdict();
                 line.col(|ui| {
                     let t = state.map_or(RichText::new(tr("offen", "open")).color(colors::faint()), |s| RichText::new(s.name()).color(state_color(s)));
                     let file = row.data.path.file_name().unwrap_or_default().to_string_lossy();
                     ui.label(t).on_hover_text(file);
                 });
-                let proposals = row.proposals();
-                for (f, now) in row.check_values().iter().enumerate() {
+                let (names, proposals) = (row.check_values(), row.proposals());
+                for f in 0..EXTRA + offers::COVER {
+                    let (now, proposed) = match f.checked_sub(EXTRA) {
+                        None => (names[f].as_str(), proposals[f].clone()),
+                        Some(w) => (row.present(w), row.offers(w).iter().map(Offer::text).collect()),
+                    };
+                    // The album has its own window with everything that belongs to it.
+                    let editable = f != EXTRA + offers::ALBUM;
                     let typed = editing.as_mut().filter(|e| e.0 == row.data.path && e.1 == f && free);
                     let here = typed.is_some();
                     let (_, cell) = line.col(|ui| match typed {
                         Some((_, _, text)) => {
-                            let id = egui::Id::unique(("check edit", &row.data.path, f));
-                            let new = ui.memory(|m| !m.has_focus(id)) && ui.ctx().read_response(id).is_none();
-                            let r = ui.add(egui::TextEdit::singleline(text).id(id).desired_width(ui.available_width() - 8.0));
-                            if new {
-                                r.request_focus();
-                            } else if r.lost_focus() {
-                                *act = Some(Act::Typed(i, !ui.input(|i| i.key_pressed(egui::Key::Escape))));
+                            if let Some(keep) = typing(ui, egui::Id::unique(("check edit", &row.data.path, f)), text) {
+                                *act = Some(Act::Typed(i, keep));
                             }
                         }
                         None => {
-                            if value(ui, now, proposals[f].as_deref(), free) {
-                                *act = Some(Act::Take(i, f));
+                            let hint = if editable { tr("Doppelklick: ändern", "Double click: edit") } else { "" };
+                            if let Some(n) = value(ui, now, f < EXTRA, &proposed, hint, free) {
+                                *act = Some(Act::Take(i, f, n));
                             }
                         }
                     });
-                    if cell.double_clicked() && free && !here {
+                    if editable && cell.double_clicked() && free && !here {
                         *act = Some(Act::Edit(i, f));
                     }
                 }
+                line.col(|ui| match cover_cell(ui, row, covers, free, loading) {
+                    Some(Pressed::Take(n)) => *act = Some(Act::Take(i, EXTRA + offers::COVER, n)),
+                    Some(Pressed::Load) => *act = Some(Act::Show(i)),
+                    None => {}
+                });
                 line.col(|ui| {
                     ui.vertical(|ui| {
                         ui.add_space(2.0);
                         ui.spacing_mut().item_spacing.y = 0.0;
+                        let mut sources: Vec<&(String, String)> = Vec::new();
                         match row.check.as_ref().map(|c| &c.answer) {
-                            Some(Ok(f)) if state != Some(State::Changed) => {
-                                for (text, url) in &f.sources {
-                                    if url.is_empty() {
-                                        ui.add(egui::Label::new(RichText::new(text).size(12.0)).truncate()).on_hover_text(text);
-                                        continue;
-                                    }
-                                    let link = egui::Label::new(RichText::new(text).color(colors::link()).size(12.0)).truncate().sense(egui::Sense::click());
-                                    if ui.add(link).on_hover_text(text).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                        *act = Some(Act::Browse(url.clone()));
-                                    }
-                                }
-                            }
+                            Some(Ok(f)) if state != Some(State::Changed) => sources.extend(&f.sources),
                             Some(Err(e)) if state == Some(State::Failed) => {
                                 ui.add(egui::Label::new(RichText::new(e).size(12.0)).truncate()).on_hover_text(e);
                             }
                             _ => {}
+                        }
+                        for s in row.extra_sources() {
+                            if !sources.contains(&s) {
+                                sources.push(s);
+                            }
+                        }
+                        let all = sources.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join("\n");
+                        for (text, url) in sources {
+                            if url.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(text).size(12.0)).truncate()).on_hover_text(&all);
+                                continue;
+                            }
+                            let link = egui::Label::new(RichText::new(text).color(colors::link()).size(12.0)).truncate().sense(egui::Sense::click());
+                            if ui.add(link).on_hover_text(&all).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                *act = Some(Act::Browse(url.clone()));
+                            }
                         }
                     });
                 });
@@ -308,7 +500,8 @@ fn check_table(ui: &mut Ui, rows: &[Row], list: &[usize], free: bool, facts: &dy
                             *act = Some(Act::LookUp(i));
                         }
                         let hint = tr("Die jetzigen Angaben stimmen, Vorschläge verwerfen", "The present values are right, drop the proposals");
-                        if matches!(state, Some(State::Doubt | State::Unknown | State::Changed)) && ui.button(tr("Stimmt so", "It's right")).on_hover_text(hint).clicked() {
+                        let open = matches!(state, Some(State::Doubt | State::Unknown | State::Changed)) || row.has_offers();
+                        if open && ui.button(tr("Stimmt so", "It's right")).on_hover_text(hint).clicked() {
                             *act = Some(Act::Keep(i));
                         }
                     });
@@ -318,14 +511,14 @@ fn check_table(ui: &mut Ui, rows: &[Row], list: &[usize], free: bool, facts: &dy
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::fields;
     use eframe::App as _;
     use egui::{Event, Key, PointerButton, Pos2};
 
     /// Draws one frame and returns where a text is on the screen.
-    fn frame(ctx: &egui::Context, a: &mut App, time: &mut f64, events: Vec<Event>, text: &str) -> Option<Pos2> {
+    pub fn frame(ctx: &egui::Context, a: &mut App, time: &mut f64, events: Vec<Event>, text: &str) -> Option<Pos2> {
         fn find(s: &egui::Shape, text: &str) -> Option<Pos2> {
             match s {
                 egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() * 0.5),
@@ -357,18 +550,21 @@ mod tests {
         a.page = crate::app::Page::Restructure;
         a.open_check(&[0, 1]);
         let mut time = 1.0;
-        let mut edit = |a: &mut App, last: Key| {
-            let pos = (0..4).filter_map(|_| frame(&ctx, a, &mut time, Vec::new(), "Altes Lied")).last().expect("the title is shown");
+        let mut edit = |a: &mut App, old: &str, last: Key| {
+            let pos = (0..4).filter_map(|_| frame(&ctx, a, &mut time, Vec::new(), old)).last().expect("the value is shown");
             let click = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
             for events in [vec![Event::PointerMoved(pos)], vec![click(true)], vec![click(false)], vec![click(true)], vec![click(false)], vec![], vec![Event::Text(" neu".into())], vec![key(last)], vec![], vec![]] {
                 frame(&ctx, a, &mut time, events, "");
             }
             assert!(matches!(&a.dialog, Some(Dialog::Check(v)) if v.editing.is_none()));
         };
-        edit(&mut a, Key::Escape);
+        edit(&mut a, "Altes Lied", Key::Escape);
         assert_eq!(a.rows[1].values[fields::TITLE], "Altes Lied");
-        edit(&mut a, Key::Enter);
+        edit(&mut a, "Altes Lied", Key::Enter);
         assert_eq!(a.rows[1].values[fields::TITLE], "Altes Lied neu");
+        a.rows[1].values[fields::FILM] = "Alter Film".into();
+        edit(&mut a, "Alter Film", Key::Enter);
+        assert_eq!(a.rows[1].values[fields::FILM], "Alter Film neu");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

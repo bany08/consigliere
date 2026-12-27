@@ -8,7 +8,7 @@ use egui_extras::{Column as Width, TableBuilder};
 use super::colors;
 use super::grid::{check_mark, fill, header};
 use super::{caption, open_external, pick_folder};
-use crate::app::App;
+use crate::app::{App, ClipColumn};
 use crate::i18n::tr;
 use crate::{clip, convert, fields, quiz, text};
 
@@ -79,15 +79,10 @@ impl App {
                     }
                     ui.separator();
                     let hint = tr(
-                        "Fragt MusicBrainz, wann die angekreuzten Lieder zuerst erschienen sind und zu welcher Richtung der Künstler gehört. Gesendet werden Künstler und Titel; je Lied dauert es ein paar Sekunden, bei überlastetem Dienst länger.\nFrühere Jahre und fehlende Genres werden übernommen und blau gezeigt, die Dateien bleiben vorerst unverändert.",
-                        "Asks MusicBrainz when the checked songs were first released and which style the artist belongs to. Artist and title are sent; each song takes a few seconds, more if the service is busy.\nEarlier years and missing genres are taken over and shown in blue, the files stay unchanged for now.",
+                        "Sucht Jahr, Genre und Film/Serie der angekreuzten Lieder und prüft Künstler und Titel. Was gesucht wird, stellst du im nächsten Fenster ein.\nEs wird nichts überschrieben: Alles Gefundene ist erst ein Vorschlag.",
+                        "Finds year, genre and film/series of the checked songs and checks artist and title. The next window lets you choose what to look for.\nNothing is overwritten: everything found is a proposal first.",
                     );
-                    let button = egui::Button::new(tr("🌐 Jahre und Genres suchen", "🌐 Find years and genres"));
-                    if ui.add_enabled(!chosen.is_empty(), button).on_hover_text(hint).on_disabled_hover_text(tr("Erst Lieder ankreuzen", "First check some songs")).clicked() {
-                        self.find_details(&ctx);
-                    }
-                    let hint = tr("Können Künstler, Titel und Jahr der angekreuzten Lieder stimmen?", "Can artist, title and year of the checked songs be right?");
-                    let button = egui::Button::new(tr("Angaben prüfen …", "Check details …"));
+                    let button = egui::Button::new(tr("🌐 Angaben suchen und prüfen …", "🌐 Find and check details …"));
                     if ui.add_enabled(!chosen.is_empty(), button).on_hover_text(hint).on_disabled_hover_text(tr("Erst Lieder ankreuzen", "First check some songs")).clicked() {
                         self.open_check(&chosen);
                     }
@@ -239,6 +234,8 @@ impl App {
             ui.centered_and_justified(|ui| {
                 let t = if self.busy() {
                     tr("Dateien werden gelesen …", "Reading files …")
+                } else if self.mask_hides() {
+                    super::left::nothing_fits()
                 } else {
                     tr(
                         "Links einen Ordner mit Musik anklicken.\nLinks unten schließt „Unterordner“ auch die Ordner darunter ein.",
@@ -252,6 +249,7 @@ impl App {
         let can_play = convert::installed("ffplay");
         let mut play = None;
         let mut look = None;
+        let (sorted, mut sort) = (self.clip_sort, None);
         let busy = self.busy();
         let (default, seconds, online) = (self.s.clips.start, self.s.clips.seconds, self.s.clips.online);
         let playing = self.player.as_ref().map(|p| p.path.clone());
@@ -266,6 +264,7 @@ impl App {
                 .cell_margin(egui::Margin::ZERO)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .auto_shrink(false)
+                .sense(Sense::click())
                 .column(Width::exact(28.0))
                 .column(Width::exact(30.0))
                 .column(Width::exact(32.0));
@@ -273,8 +272,31 @@ impl App {
                 t = t.column(Width::initial(w).at_least(34.0).resizable(true).clip(true));
             }
             t.header(21.0, |mut h| {
-                for name in ["", "", "", tr("Beginn", "Start"), tr("Länge", "Length"), tr("Gesamt", "Total"), tr("Titel", "Title"), tr("Künstler", "Artist"), tr("Jahr", "Year"), tr("Film/Serie", "Film/series"), "Genre", tr("Quelle", "Source"), tr("Ziel", "Target")] {
-                    h.col(|ui| header(ui, name));
+                use ClipColumn::*;
+                for (name, column) in [
+                    ("", Some(On)),
+                    ("", None),
+                    ("", None),
+                    (tr("Beginn", "Start"), Some(Start)),
+                    (tr("Länge", "Length"), Some(Length)),
+                    (tr("Gesamt", "Total"), Some(Total)),
+                    (tr("Titel", "Title"), Some(Field(fields::TITLE))),
+                    (tr("Künstler", "Artist"), Some(Field(fields::ARTIST))),
+                    (tr("Jahr", "Year"), Some(Year)),
+                    (tr("Film/Serie", "Film/series"), Some(Field(fields::FILM))),
+                    ("Genre", Some(Field(fields::GENRE))),
+                    (tr("Quelle", "Source"), Some(Source)),
+                    (tr("Ziel", "Target"), Some(Target)),
+                ] {
+                    let arrow = match sorted {
+                        Some((c, up)) if column == Some(c) => if up { "⏶" } else { "⏷" },
+                        _ => "",
+                    };
+                    let (_, r) = h.col(|ui| header(ui, format!("{name} {arrow}").trim()));
+                    let hint = if column == Some(On) { tr("Klick: angekreuzte Lieder nach oben", "Click: checked songs to the top") } else { tr("Klick: sortieren, noch einmal: umgekehrt", "Click: sort, once more: the other way round") };
+                    if let (Some(c), true) = (column, column.is_some() && r.on_hover_text(hint).clicked()) {
+                        sort = Some(c);
+                    }
                 }
             })
             .body(|body| {
@@ -372,11 +394,63 @@ impl App {
                 });
             });
         });
+        if let Some(c) = sort {
+            self.sort_clips_by(c);
+            return;
+        }
         if let Some(i) = play {
             self.play_clip(i);
         }
         if let Some(i) = look {
             self.look_up(&ui.ctx().clone(), i);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Page;
+    use crate::ui::check::tests::frame;
+    use egui::{Event, PointerButton};
+
+    #[test]
+    fn a_click_on_a_heading_sorts_the_excerpts() {
+        let (dir, _) = crate::tags::tests::samples("sorted");
+        let (ctx, mut a) = crate::app::tests::app_in(&dir);
+        a.page = Page::Clips;
+        let n = a.rows.len();
+        for (i, r) in a.rows.iter_mut().enumerate() {
+            r.values[fields::TITLE] = format!("Lied {}", (i * 7) % n + 5);
+            r.values[fields::YEAR] = (1990 + i).to_string();
+            r.values[fields::ORIGINAL_YEAR].clear();
+        }
+        let titles = |a: &App| a.rows.iter().map(|r| r.values[fields::TITLE].clone()).collect::<Vec<_>>();
+        let mut time = 1.0;
+        let mut click = |a: &mut App, head: &str| {
+            let pos = (0..4).filter_map(|_| frame(&ctx, a, &mut time, Vec::new(), head)).last().expect("the heading is shown");
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            for events in [vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]] {
+                frame(&ctx, a, &mut time, events, "");
+            }
+        };
+        click(&mut a, "Titel");
+        let up = titles(&a);
+        // Numbers count as numbers: 5, 6, … 9, 10.
+        assert_eq!((up[0].as_str(), up[5].as_str(), a.clip_sort), ("Lied 5", "Lied 10", Some((ClipColumn::Field(fields::TITLE), true))));
+        click(&mut a, "Titel ⏶");
+        assert_eq!(titles(&a), up.into_iter().rev().collect::<Vec<_>>());
+        click(&mut a, "Jahr");
+        assert_eq!((a.rows[0].year(), a.rows[n - 1].year()), ("1990", (1989 + n).to_string().as_str()));
+        // Checked songs come first, and each keeps its own mark.
+        let last = a.rows[n - 1].data.path.clone();
+        a.clips.entry(last.clone()).or_default().on = true;
+        a.sort_clips_by(ClipColumn::On);
+        assert_eq!((&a.rows[0].data.path, a.clip_on(&a.rows[0]), a.clip_on(&a.rows[1])), (&last, true, false));
+        for c in [ClipColumn::Start, ClipColumn::Length, ClipColumn::Total, ClipColumn::Source, ClipColumn::Target] {
+            a.sort_clips_by(c);
+            assert_eq!((a.rows.len(), a.sort), (n, None));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

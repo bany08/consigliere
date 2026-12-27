@@ -29,7 +29,7 @@ impl App {
             Dialog::Preview { .. } => (tr("Vorschau der Änderungen", "Preview of the changes"), [860.0, 520.0]),
             Dialog::Import { .. } => (tr("Tabelle einlesen", "Import table"), [560.0, 460.0]),
             Dialog::Lookup(_) => (tr("Zum Lied nachschlagen", "Look up the song"), [940.0, 620.0]),
-            Dialog::Check(_) => (tr("Angaben prüfen", "Check details"), [1040.0, 600.0]),
+            Dialog::Check(_) => (tr("Angaben suchen und prüfen", "Find and check details"), [(ctx.content_rect().width() - 40.0).clamp(700.0, 1240.0), 640.0]),
             Dialog::Claude(_) => (tr("Mit Claude verbinden", "Connect Claude"), [600.0, 470.0]),
             Dialog::Properties(_) => (tr("Eigenschaften", "Properties"), [480.0, 380.0]),
             Dialog::Confirm { .. } => (tr("Bitte bestätigen", "Please confirm"), [420.0, 130.0]),

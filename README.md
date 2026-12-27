@@ -92,14 +92,32 @@ cargo build --release
 
 Ein Ordner lässt sich gleich mitgeben: `./target/release/consigliere ~/Musik`
 
+## Nur bestimmte Dateien zeigen
+
+Links unten begrenzt die **Dateimaske** die Liste auf bestimmte Dateinamen. Darunter steht in Worten, was sie bewirkt. Mit
+der Eingabetaste wird sie angewendet, ✖ zeigt wieder alles.
+
+| Maske | Bedeutung |
+|---|---|
+| `live` | Der Name enthält „live“, egal ob groß oder klein. |
+| `live; mix` | Das eine oder das andere. |
+| `!live` | Nur Namen ohne „live“. |
+| `01*` | Der Name beginnt mit 01. `*` steht für beliebigen Text, `?` für genau ein Zeichen. |
+
+Der Knopf ★ daneben setzt eine Maske aus Wörtern zusammen, bietet fertige an und merkt sich eigene. Die Maske gilt auch für
+**Ordner umbauen** und **Doppelte finden**.
+
 ## Ausschnitte für ein Musik-Ratespiel
 
 1. Links den Ordner mit der Musik anklicken und oben **✂ Ausschnitte** wählen.
 2. Die gewünschten Lieder ankreuzen, oder **Alle ankreuzen**.
-3. **🌐 Jahre und Genres suchen** ergänzt das Jahr der ersten Veröffentlichung und fehlende Genres.
-   Titel und Künstler müssen dafür ausgefüllt sein. Gefundenes erscheint blau und lässt sich ändern.
+3. **🌐 Angaben suchen und prüfen** schlägt das Jahr der ersten Veröffentlichung, fehlende Genres und Filme vor.
+   Titel und Künstler müssen dafür ausgefüllt sein. Übernommen wird nur, was man anklickt, siehe unten.
 4. Mit ▶ in den Ausschnitt hineinhören und bei Bedarf Beginn und Länge ändern.
 5. Rechts Zielordner, Länge und Format wählen, dann **Ausschnitte erstellen**.
+
+Ein Klick auf eine Spaltenüberschrift sortiert die Liste, ein zweiter dreht die Reihenfolge um; über den Häkchen kommen die
+angekreuzten Lieder nach oben. In dieser Reihenfolge werden die Ausschnitte auch nummeriert.
 
 Bei einzelnen Liedern hilft 🔎 weiter, siehe unten. **Aktualisieren** gibt es auch hier: Es schreibt geänderte Angaben in die
 Musikdateien.
@@ -167,29 +185,41 @@ mit Strg+L.
 
 Alles lässt sich dort auch von Hand ändern. In die Datei kommt es wie immer erst mit **Aktualisieren**.
 
-### Angaben prüfen
+### Angaben suchen und prüfen
 
-Können Künstler, Titel und Jahr stimmen? **Angaben prüfen** beantwortet das für viele Lieder auf einmal: unter
-**Werkzeuge**, mit einem Rechtsklick in der Liste oder im Bereich **Ausschnitte** für die angekreuzten Lieder.
+Können Künstler, Titel und Jahr stimmen, und welche Genres und Filme fehlen? **Angaben suchen und prüfen** beantwortet das
+für viele Lieder auf einmal: unter **Werkzeuge**, mit einem Rechtsklick in der Liste oder im Bereich **Ausschnitte** für die
+angekreuzten Lieder. Überschrieben wird dabei nichts: Alles Gefundene steht als Vorschlag unter dem jetzigen Wert.
 
-![Angaben prüfen](docs/pruefen.png)
+![Angaben suchen und prüfen](docs/pruefen.png)
+
+Was gesucht wird, lässt sich oben ankreuzen:
+
+- **Künstler, Titel und Jahr** werden verglichen. Erkannt werden ein falsches Jahr, vertauschte Künstler und Titel sowie
+  Schreibfehler. Verglichen werden nur die Angaben, nicht die Musik: Steckt in der Datei ein ganz anderes Lied, fällt das
+  nicht auf.
+- **Genre** wird nur gesucht, wo es fehlt.
+- **Film/Serie** ebenso: erkannt am Albumnamen oder an einem Soundtrack, auf dem das Lied in den ersten beiden Jahren
+  erschienen ist.
 
 | Ergebnis | Bedeutung |
 |---|---|
 | passt | MusicBrainz oder Wikipedia bestätigt die Angaben. |
-| zweifelhaft | Beide sagen etwas anderes. Darunter steht ein Vorschlag, der sich anklicken lässt, daneben die Quelle. |
+| Vorschlag | Falsch ist nichts, aber es gibt einen Vorschlag, zum Beispiel für ein fehlendes Genre. |
+| zweifelhaft | Beide sagen etwas anderes. Darunter steht ein Vorschlag, daneben die Quelle. |
 | nicht gefunden | Kein Dienst kennt das Lied. Falsch muss es deshalb nicht sein. |
-| keine Antwort | Der Dienst war überlastet. **Prüfen** fragt nur bei diesen Liedern noch einmal. |
+| keine Antwort | Der Dienst war überlastet. **Suchen und prüfen** fragt nur bei diesen Liedern noch einmal. |
 
-- Erkannt werden ein falsches Jahr, vertauschte Künstler und Titel sowie Schreibfehler. Verglichen werden nur die Angaben,
-  nicht die Musik: Steckt in der Datei ein ganz anderes Lied, fällt das nicht auf.
+- Ein Klick auf einen Vorschlag übernimmt ihn. Passen mehrere, zum Beispiel weil sich die Quellen widersprechen, stehen sie
+  untereinander, der wahrscheinlichste oben. **Alle Vorschläge übernehmen** nimmt bei jedem Lied die obersten. **Stimmt so** verwirft
+  die Vorschläge für ein Lied.
+- Während der Suche steht unten, was das Programm gerade tut. Je Lied dauert es einige Sekunden, bei überlastetem Dienst auch
+  länger als eine Minute. **Abbrechen** behält, was schon gefunden ist.
 - Gemeint ist das Jahr der ersten Veröffentlichung. Ein anderes wird als „Originaljahr“ vorgeschlagen, das Jahr des Albums
   bleibt.
-- Ein Doppelklick auf Künstler, Titel oder Jahr ändert den Wert gleich im Fenster: Eingabe übernimmt, Esc verwirft.
-- **Stimmt so** verwirft einen Vorschlag. Die Ergebnisse stehen auch in der Spalte „Prüfung“ und gelten, bis der Ordner neu
-  eingelesen wird.
-- Je Lied dauert es einige Sekunden, bei überlastetem Dienst auch eine halbe Minute. **Abbrechen** behält, was schon
-  geprüft ist.
+- Ein Doppelklick auf Künstler, Titel, Jahr, Genre oder Film ändert den Wert gleich im Fenster: Eingabe übernimmt, Esc
+  verwirft.
+- Die Ergebnisse stehen auch in der Spalte „Prüfung“ und gelten, bis der Ordner neu eingelesen wird.
 
 ### Claude mithelfen lassen
 
@@ -206,24 +236,31 @@ wird, entscheidet man in Consigliere.
    claude mcp add --scope user consigliere -- /usr/bin/consigliere --mcp
    ```
 
-2. Unter **Angaben prüfen** auf **Für Claude freigeben** klicken. Freigegeben werden die Lieder, die dort gerade zu sehen
+2. Unter **Angaben suchen und prüfen** auf **Für Claude freigeben** klicken. Freigegeben werden die Lieder, die dort gerade zu sehen
    sind.
 3. Claude bitten, zum Beispiel: „Sieh dir die Lieder an, die ich in Consigliere freigegeben habe. Prüfe Künstler, Titel und
-   Jahr der unklaren und schlage zu jedem Lied ein bis zwei interessante Infos vor.“
-4. Bei geöffnetem Consigliere erscheinen die Vorschläge nach wenigen Sekunden, sonst beim nächsten Start. Künstler, Titel
-   und Jahr stehen als Vorschlag in der Liste, neue Infos hinter 💡 neben dem Lied. Dort lassen sie sich übernehmen oder
-   verwerfen.
+   Jahr der unklaren. Schlage Kategorien, Film oder Serie, das Originalalbum und Titelbilder vor, wo sie fehlen oder von
+   einem Sampler stammen, und zu jedem Lied ein bis zwei interessante Infos.“
+4. Bei geöffnetem Consigliere erscheinen die Vorschläge nach wenigen Sekunden, sonst beim nächsten Start. Künstler, Titel,
+   Jahr, Genre, Film/Serie und Album stehen als Vorschlag in der Liste, neue Infos hinter 💡 neben dem Lied. Dort lassen sie
+   sich übernehmen oder verwerfen.
 
-- Claude sieht von jedem freigegebenen Lied Dateiname, Künstler, Titel, Jahr, Album, das Ergebnis der Prüfung und die
-  eigenen Infos. Diese Angaben gehen an Anthropic. Die Musik und die Ordner bekommt Claude nicht.
+- **Titelbilder** schlägt Claude als Link vor. Geladen werden sie erst mit **Titelbilder ansehen** oder **Bild?**, dann
+  lassen sie sich ansehen und mit einem Klick übernehmen. Das Programm verkleinert sie dabei. Für ein öffentliches Quiz bitte
+  die Bildrechte beachten.
+- **Kategorien** ersetzen das ganze Feld „Genre“, mehrere durch Komma getrennt. Claude erfährt, welche es bei den
+  freigegebenen Liedern schon gibt.
+- Mit dem **Album** kommt auch dessen Jahr. Track, Disc und Albumkünstler werden angepasst, falls sie ausgefüllt sind. Das
+  Jahr fürs Quiz wird dadurch nie später.
+- Claude sieht von jedem freigegebenen Lied Dateiname, Künstler, Titel, Jahr, Album, Genre, Film/Serie, ob ein Titelbild da
+  ist, das Ergebnis der Prüfung und die eigenen Infos. Diese Angaben gehen an Anthropic. Die Musik und die Ordner bekommt Claude nicht.
 - Der Server kann keine Musikdateien lesen oder ändern. **Freigabe beenden** nimmt Claude den Zugriff wieder.
-- Auch Claude kann sich irren, deshalb gehört zu jedem Jahr und jeder Info ein Link. Am besten kurz hineinsehen.
+- Auch Claude kann sich irren, deshalb gehört zu jedem Jahr, Film, Album und jeder Info ein Link. Am besten kurz hineinsehen.
 
 ### Gut zu wissen
 
-- **Jahre bitte prüfen.** Sie stammen aus MusicBrainz, einer von Freiwilligen gepflegten Datenbank. Übernommen
-  wird nur ein früheres Jahr als das vorhandene, gespeichert im üblichen Feld „Originaljahr“. War noch gar kein
-  Jahr eingetragen, kommt es ins Feld „Jahr“.
+- **Jahre bitte prüfen.** Sie stammen aus MusicBrainz, einer von Freiwilligen gepflegten Datenbank. Ein
+  übernommenes Jahr steht im üblichen Feld „Originaljahr“. War noch gar kein Jahr eingetragen, kommt es ins Feld „Jahr“.
 - **Genres** richten sich nach dem Künstler, nicht nach dem einzelnen Lied.
 - **Film/Serie** ist ein eigenes Feld dieses Programms (`FILM`). Andere Programme zeigen es
   möglicherweise nicht an.
@@ -241,9 +278,10 @@ wird, entscheidet man in Consigliere.
   früheren Dateien.
 - Ins Internet geht das Programm nur für die Suche. Gesendet werden die Suchwörter, zum Beispiel Künstler und
   Titel, an [MusicBrainz](https://musicbrainz.org); Titelbilder kommen vom
-  [Cover Art Archive](https://coverartarchive.org). „Zum Lied nachschlagen“ und „Angaben prüfen“ fragen außerdem
+  [Cover Art Archive](https://coverartarchive.org). „Zum Lied nachschlagen“ und „Angaben suchen und prüfen“ fragen außerdem
   [Wikipedia](https://www.wikipedia.org). Google, Discogs und YouTube erfahren die Suchwörter erst, wenn man dort auf den
-  jeweiligen Knopf drückt. Claude erfährt nur etwas über Lieder, die man selbst freigibt. Musikdateien werden nie übertragen.
+  jeweiligen Knopf drückt. Von Claude
+  vorgeschlagene Titelbilder lädt das Programm erst nach einem Klick von der vorgeschlagenen Adresse. Claude erfährt nur etwas über Lieder, die man selbst freigibt. Musikdateien werden nie übertragen.
 - Ist die Paketquelle eingetragen, fragt das System wie bei allen anderen Quellen regelmäßig bei GitHub nach neuen
   Fassungen.
 
