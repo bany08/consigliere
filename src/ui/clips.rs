@@ -10,7 +10,7 @@ use super::grid::{check_mark, fill, header};
 use super::{caption, open_external, pick_folder};
 use crate::app::App;
 use crate::i18n::tr;
-use crate::{clip, convert, fields, text};
+use crate::{clip, convert, fields, quiz, text};
 
 /// Entry for seconds, shown as minutes and seconds. Both "75" and "1:15" can be typed.
 fn time(ui: &mut Ui, seconds: &mut u32, max: u32) -> bool {
@@ -119,8 +119,12 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let o = &mut self.s.clips;
             caption(ui, tr("Wofür", "Purpose"));
-            ui.radio_value(&mut o.online, false, tr("Zum Anhören, mit Kartenliste", "For listening, with a card list"));
-            ui.radio_value(&mut o.online, true, tr("Für das Online-Quiz", "For the online quiz"));
+            let mut other = ui.radio_value(&mut o.online, false, tr("Zum Anhören, mit Kartenliste", "For listening, with a card list")).changed();
+            other |= ui.radio_value(&mut o.online, true, tr("Für das Online-Quiz", "For the online quiz")).changed();
+            if other {
+                // The results belong to the other kind of excerpts.
+                self.clips.values_mut().for_each(|m| m.result = None);
+            }
             ui.add_space(6.0);
             egui::Grid::new("clip times").num_columns(2).show(ui, |ui| {
                 ui.label(tr("Länge", "Length"));
@@ -228,7 +232,7 @@ impl App {
         let mut play = None;
         let mut look = None;
         let busy = self.busy();
-        let (default, seconds) = (self.s.clips.start, self.s.clips.seconds);
+        let (default, seconds, online) = (self.s.clips.start, self.s.clips.seconds, self.s.clips.online);
         let playing = self.player.as_ref().map(|p| p.path.clone());
         let (rows, clips) = (&mut self.rows, &mut self.clips);
         egui::ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| {
@@ -244,11 +248,11 @@ impl App {
                 .column(Width::exact(28.0))
                 .column(Width::exact(30.0))
                 .column(Width::exact(32.0));
-            for w in [50.0, 48.0, 150.0, 120.0, 50.0, 110.0, 84.0, 150.0] {
+            for w in [50.0, 48.0, 125.0, 100.0, 46.0, 74.0, 60.0, 105.0, 136.0] {
                 t = t.column(Width::initial(w).at_least(34.0).resizable(true).clip(true));
             }
             t.header(21.0, |mut h| {
-                for name in ["", "", "", tr("Beginn", "Start"), tr("Dauer", "Duration"), tr("Titel", "Title"), tr("Künstler", "Artist"), tr("Jahr", "Year"), tr("Film/Serie", "Film/series"), "Genre", tr("Datei / Ergebnis", "File / result")] {
+                for name in ["", "", "", tr("Beginn", "Start"), tr("Dauer", "Duration"), tr("Titel", "Title"), tr("Künstler", "Artist"), tr("Jahr", "Year"), tr("Film/Serie", "Film/series"), "Genre", tr("Quelle", "Source"), tr("Ziel", "Target")] {
                     h.col(|ui| header(ui, name));
                 }
             })
@@ -309,17 +313,27 @@ impl App {
                             }
                         });
                     }
-                    line.col(|ui| {
-                        fill(ui, back);
-                        ui.add_space(4.0);
-                        let file = |p: &std::path::Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                        let (t, color) = match &mark.result {
-                            Some(Ok(p)) => (format!("✔ {}", file(p)), colors::good()),
-                            Some(Err(e)) => (format!("✖ {e}"), colors::bad()),
-                            None => (file(&row.data.path), colors::text()),
-                        };
-                        ui.add(egui::Label::new(RichText::new(t).size(12.5).color(color)).truncate().sense(Sense::hover()));
-                    });
+                    let file = |p: &std::path::Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let result = match &mark.result {
+                        Some(Ok(p)) => (format!("✔ {}", file(p)), colors::good()),
+                        Some(Err(e)) => (format!("✖ {e}"), colors::bad()),
+                        None if online => match quiz::id_of(&row.data.user) {
+                            Ok(Some(id)) => (id, colors::text()),
+                            Ok(None) => (tr("neu, Kennung folgt", "new, mark follows").into(), colors::faint()),
+                            Err(e) => (format!("✖ {e}"), colors::bad()),
+                        },
+                        None => (String::new(), colors::text()),
+                    };
+                    for (t, color) in [(file(&row.data.path), colors::text()), result] {
+                        line.col(|ui| {
+                            fill(ui, back);
+                            ui.add_space(4.0);
+                            let label = ui.add(egui::Label::new(RichText::new(&t).size(12.5).color(color)).truncate().sense(Sense::hover()));
+                            if !t.is_empty() {
+                                label.on_hover_text(&t);
+                            }
+                        });
+                    }
                     if new.on != mark.on || new.start != mark.start {
                         clips.insert(row.data.path.clone(), new);
                     }
