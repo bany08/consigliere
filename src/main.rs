@@ -87,6 +87,7 @@ impl Shot {
             "editor" => a.open_editor(0, 0),
             "pictures" => a.open_editor(0, 4),
             "compare" => a.open_editor(0, 6),
+            "lookup" => a.look_up(ctx, 0),
             "options" => a.dialog = Some(Dialog::Options(0)),
             "tags" => a.dialog = Some(Dialog::Options(3)),
             "columns" => a.dialog = Some(Dialog::Columns),
@@ -112,8 +113,12 @@ impl eframe::App for Shot {
         }
         // Without this an unfocused window would stop drawing.
         ctx.request_repaint();
-        self.frame += 1;
-        if self.frame == FRAMES {
+        // Answers from the internet take longer than the frames do, but not forever.
+        let waiting = matches!(self.app.dialog, Some(app::Dialog::Lookup(_))) && self.app.net.is_some() && ctx.input(|i| i.time) < 45.0;
+        if !(waiting && self.frame + 1 == FRAMES) {
+            self.frame += 1;
+        }
+        if self.frame == FRAMES && self.picture.is_none() {
             let (tx, rx) = channel();
             self.picture = Some(rx);
             let ctx2 = ctx.clone();

@@ -44,6 +44,7 @@ enum Act {
     Sort(usize),
     SkipAll(u8),
     Editor(usize),
+    LookUp(usize),
     Properties(usize),
     Open(usize, bool),
     Case(Case),
@@ -193,6 +194,7 @@ impl App {
             Act::Sort(c) => self.sort_by(c),
             Act::SkipAll(how) => self.skip_all(how),
             Act::Editor(r) => self.open_editor(r, 0),
+            Act::LookUp(r) => self.look_up(ctx, r),
             Act::Properties(r) => self.dialog = Some(Dialog::Properties(r)),
             Act::Open(r, folder) => {
                 let p = self.rows[r].data.path.clone();
@@ -332,6 +334,7 @@ fn context(ui: &mut Ui, i: usize, n: usize, c: &Column, acts: &mut Vec<Act>) {
     item(ui, tr("Ordner zeigen", "Open folder"), Act::Open(i, true));
     ui.separator();
     item(ui, tr("Alle Tags bearbeiten …  (Strg+G)", "Full tag edit …  (Ctrl+G)"), Act::Editor(i));
+    item(ui, tr("Zum Lied nachschlagen …  (Strg+L)", "Look up the song …  (Ctrl+L)"), Act::LookUp(i));
     item(ui, tr("Eigenschaften …  (Strg+P)", "Properties …  (Ctrl+P)"), Act::Properties(i));
     if matches!(c, Column::Field(_) | Column::Name | Column::NewName) {
         item(ui, tr("Zelle bearbeiten  (F2)", "Edit cell  (F2)"), Act::Edit(i, n));

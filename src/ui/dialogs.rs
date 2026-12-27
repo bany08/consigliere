@@ -28,6 +28,7 @@ impl App {
             Dialog::RemoveTags(_) => (tr("Tags entfernen", "Remove tags"), [360.0, 240.0]),
             Dialog::Preview { .. } => (tr("Vorschau der Änderungen", "Preview of the changes"), [860.0, 520.0]),
             Dialog::Import { .. } => (tr("Tabelle einlesen", "Import table"), [560.0, 460.0]),
+            Dialog::Lookup(_) => (tr("Zum Lied nachschlagen", "Look up the song"), [940.0, 620.0]),
             Dialog::Properties(_) => (tr("Eigenschaften", "Properties"), [480.0, 380.0]),
             Dialog::Confirm { .. } => (tr("Bitte bestätigen", "Please confirm"), [420.0, 130.0]),
         };
@@ -51,6 +52,7 @@ impl App {
                     Dialog::RemoveTags(which) => self.remove_tags(ui, which),
                     Dialog::Preview { lines, what } => self.preview(ui, lines, *what),
                     Dialog::Import { head, rows, map } => self.import_view(ui, head, rows, map),
+                    Dialog::Lookup(l) => self.lookup_view(ui, l),
                     Dialog::Properties(row) => self.properties(ui, *row),
                     Dialog::Confirm { text, yes } => {
                         ui.add(egui::Label::new(text.as_str()).wrap());

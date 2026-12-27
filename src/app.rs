@@ -162,6 +162,31 @@ impl Row {
         matches!(self.values[fields::GENRE].trim().to_lowercase().as_str(), "" | "other" | "unknown" | "sonstige" | "sonstiges" | "unbekannt")
     }
 
+    /// Uses this year for the quiz, whatever was there before. The date of the album stays in "Year".
+    pub fn take_year(&mut self, year: &str) {
+        let empty = self.values[fields::YEAR].trim().is_empty() && self.year_field() == fields::YEAR;
+        self.values[if empty { fields::YEAR } else { fields::ORIGINAL_YEAR }] = year.to_string();
+        self.result = None;
+    }
+
+    /// Replaces the details of a sampler by those of the record the song comes from.
+    pub fn take_record(&mut self, a: &online::Appearance) {
+        self.values[fields::ALBUM] = a.title.clone();
+        self.values[fields::YEAR] = a.year().to_string();
+        let later = clip::year(&self.values[fields::ORIGINAL_YEAR]).is_some_and(|y| y > a.year());
+        if later {
+            self.values[fields::ORIGINAL_YEAR] = a.year().to_string();
+        }
+        // These would still belong to the sampler. Empty fields stay empty.
+        let track = a.track.map(|(n, all)| format!("{n}/{all}")).unwrap_or_default();
+        for (f, v) in [(fields::TRACK, track), (fields::DISC, a.disc.to_string()), (fields::ALBUM_ARTIST, a.artist.clone())] {
+            if !self.values[f].is_empty() {
+                self.values[f] = v;
+            }
+        }
+        self.result = None;
+    }
+
     /// Takes the year of the first release if it is earlier than the known one.
     /// "Year" keeps the date of the album; the earlier one goes to "Original year".
     pub fn take_first_year(&mut self, found: u32) -> bool {
@@ -225,6 +250,20 @@ pub enum Msg {
     Releases(Result<Vec<Release>, String>),
     AlbumLoaded(Box<Result<Album, String>>),
     Cover(String, Result<Option<Vec<u8>>, String>),
+    /// What a song was released on.
+    Records(PathBuf, Result<online::Records, String>),
+    Article(PathBuf, Result<Option<online::Article>, String>),
+}
+
+/// The window that shows what is known about one song.
+#[derive(Default)]
+pub struct Lookup {
+    pub path: PathBuf,
+    /// Words for the search on the web.
+    pub words: String,
+    /// `None` while the answer is on its way.
+    pub records: Option<Result<online::Records, String>>,
+    pub article: Option<Result<Option<online::Article>, String>>,
 }
 
 #[derive(Clone)]
@@ -556,6 +595,7 @@ pub enum Dialog {
     Import { head: Vec<String>, rows: Vec<Vec<String>>, map: Vec<Option<usize>> },
     Confirm { text: String, yes: Confirmed },
     Properties(usize),
+    Lookup(Box<Lookup>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -1567,6 +1607,47 @@ impl App {
         self.status = format!("{} {}", active.len().min(a.songs.len()), tr("Zeilen ausgefüllt, noch nicht gespeichert", "rows filled in, not saved yet"));
     }
 
+    /// Collects what is known about a song: records it is on, and an article.
+    pub fn look_up(&mut self, ctx: &egui::Context, row: usize) {
+        self.finish_edit();
+        let Some(r) = self.rows.get(row) else { return };
+        let (artist, title) = (r.values[fields::ARTIST].clone(), r.values[fields::TITLE].clone());
+        let (path, known) = (r.data.path.clone(), r.year().parse::<u32>().ok());
+        let words = online::words(&artist, &title);
+        let mut l = Lookup { path: path.clone(), words, records: None, article: None };
+        if let Some(old) = self.net.take() {
+            old.cancel.store(true, Ordering::Relaxed);
+        }
+        if artist.trim().is_empty() || title.trim().is_empty() {
+            let e = tr("Dafür müssen Titel und Künstler ausgefüllt sein.", "This needs a title and an artist.").to_string();
+            l.article = Some(Err(e.clone()));
+            l.records = Some(Err(e));
+        } else {
+            let languages = if self.s.english { ["en", "de"] } else { ["de", "en"] };
+            self.net = Some(start(ctx, tr("Lied wird nachgeschlagen", "Looking up the song"), move |w| {
+                let mut found = Ok(None);
+                for l in languages {
+                    if w.cancelled() {
+                        return;
+                    }
+                    found = online::article(&artist, &title, l);
+                    if !matches!(found, Ok(None)) {
+                        break;
+                    }
+                }
+                let told = found.as_ref().ok().and_then(|a| a.as_ref()?.year());
+                w.send(Msg::Article(path.clone(), found));
+                if !w.cancelled() {
+                    let mut hints: Vec<u32> = told.into_iter().chain(known).collect();
+                    hints.dedup();
+                    let list = online::appearances(&artist, &title, &hints, || !w.cancelled());
+                    w.send(Msg::Records(path, list));
+                }
+            }));
+        }
+        self.dialog = Some(Dialog::Lookup(Box::new(l)));
+    }
+
     // ---------------------------------------------------- organise
 
     pub fn plan(&mut self, ctx: &egui::Context) {
@@ -2211,6 +2292,16 @@ impl App {
                 Ok(a) => self.online.loaded = Some(a),
                 Err(e) => self.online.message = format!("{}: {e}", tr("Keine Antwort", "No answer")),
             },
+            Msg::Records(p, r) => {
+                if let Some(Dialog::Lookup(l)) = self.dialog.as_mut().filter(|d| matches!(d, Dialog::Lookup(l) if l.path == p)) {
+                    l.records = Some(r);
+                }
+            }
+            Msg::Article(p, r) => {
+                if let Some(Dialog::Lookup(l)) = self.dialog.as_mut().filter(|d| matches!(d, Dialog::Lookup(l) if l.path == p)) {
+                    l.article = Some(r);
+                }
+            }
             Msg::Cover(id, c) => match c {
                 Ok(c) if self.online.loaded.as_ref().is_some_and(|a| a.release.id == id) => self.online.cover = c,
                 Ok(_) => {}
@@ -2313,6 +2404,24 @@ mod tests {
             assert_eq!(r.take_first_year(1987), taken);
             assert_eq!([&r.values[fields::YEAR], &r.values[fields::ORIGINAL_YEAR]], want);
         }
+    }
+
+    #[test]
+    fn details_of_the_original_replace_those_of_a_sampler() {
+        let mut d = crate::vars::tests::sample();
+        for (f, v) in [(fields::ALBUM, "Hits"), (fields::YEAR, "2004"), (fields::ORIGINAL_YEAR, ""), (fields::TRACK, "14/40"), (fields::DISC, ""), (fields::ALBUM_ARTIST, "Various Artists")] {
+            d.values[f] = v.into();
+        }
+        let mut r = Row::new(d);
+        r.take_year("1982");
+        assert_eq!([&r.values[fields::YEAR], &r.values[fields::ORIGINAL_YEAR]], ["2004", "1982"]);
+        let a = online::Appearance { title: "Platte".into(), artist: "Band".into(), date: "1983-06-08".into(), track: Some((3, 10)), disc: 1, ..Default::default() };
+        r.take_record(&a);
+        let now = [fields::ALBUM, fields::YEAR, fields::ORIGINAL_YEAR, fields::TRACK, fields::DISC, fields::ALBUM_ARTIST].map(|f| r.values[f].as_str());
+        assert_eq!(now, ["Platte", "1983", "1982", "3/10", "", "Band"]);
+        assert_eq!(r.year(), "1982");
+        r.take_year("1981");
+        assert_eq!(r.year(), "1981");
     }
 
     /// Application on a folder of its own, without the settings of this computer.
@@ -2580,6 +2689,13 @@ mod tests {
             Dialog::Preview { lines: vec![PreviewLine { path: "a".into(), field: "b".into(), old: "c".into(), new: String::new() }], what: What::Both },
             Dialog::Import { head: vec!["Titel".into()], rows: vec![vec!["x".into()]], map: vec![Some(3)] },
             Dialog::Confirm { text: "?".into(), yes: Confirmed::Scan }, Dialog::Properties(0),
+            Dialog::Lookup(Box::new(Lookup { path: a.rows[0].data.path.clone(), ..Default::default() })),
+            Dialog::Lookup(Box::new(Lookup {
+                path: a.rows[0].data.path.clone(),
+                words: "x".into(),
+                records: Some(Ok(online::Records { list: vec![online::Appearance { title: "A".into(), date: "1982".into(), ..Default::default() }], first: Some(1982), partial: true })),
+                article: Some(Ok(Some(online::Article { title: "A".into(), text: "== B ==\nC".into(), url: "u".into() }))),
+            })),
         ] {
             a.dialog = Some(d);
             draw(&mut a);

@@ -202,6 +202,7 @@ impl App {
         }
         let can_play = convert::installed("ffplay");
         let mut play = None;
+        let mut look = None;
         let busy = self.busy();
         let (default, seconds) = (self.s.clips.start, self.s.clips.seconds);
         let playing = self.player.as_ref().map(|p| p.path.clone());
@@ -217,12 +218,13 @@ impl App {
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .auto_shrink(false)
                 .column(Width::exact(28.0))
-                .column(Width::exact(30.0));
+                .column(Width::exact(30.0))
+                .column(Width::exact(32.0));
             for w in [50.0, 48.0, 150.0, 120.0, 50.0, 110.0, 84.0, 150.0] {
                 t = t.column(Width::initial(w).at_least(34.0).resizable(true).clip(true));
             }
             t.header(21.0, |mut h| {
-                for name in ["", "", tr("Beginn", "Start"), tr("Dauer", "Duration"), tr("Titel", "Title"), tr("Künstler", "Artist"), tr("Jahr", "Year"), tr("Film/Serie", "Film/series"), "Genre", tr("Datei / Ergebnis", "File / result")] {
+                for name in ["", "", "", tr("Beginn", "Start"), tr("Dauer", "Duration"), tr("Titel", "Title"), tr("Künstler", "Artist"), tr("Jahr", "Year"), tr("Film/Serie", "Film/series"), "Genre", tr("Datei / Ergebnis", "File / result")] {
                     h.col(|ui| header(ui, name));
                 }
             })
@@ -247,6 +249,14 @@ impl App {
                         ui.add_space(3.0);
                         if ui.add_enabled(can_play, button).on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
                             play = Some(i);
+                        }
+                    });
+                    line.col(|ui| {
+                        fill(ui, back);
+                        ui.add_space(3.0);
+                        let hint = tr("Zum Lied nachschlagen: Originalversion, Jahr, Wissenswertes", "Look up the song: original version, year, background");
+                        if ui.add(egui::Button::new("🔎").small()).on_hover_text(hint).clicked() {
+                            look = Some(i);
                         }
                     });
                     line.col(|ui| {
@@ -294,6 +304,9 @@ impl App {
         });
         if let Some(i) = play {
             self.play_clip(i);
+        }
+        if let Some(i) = look {
+            self.look_up(&ui.ctx().clone(), i);
         }
     }
 }

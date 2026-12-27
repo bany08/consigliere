@@ -7,6 +7,7 @@ mod editor;
 mod grid;
 mod left;
 mod library;
+mod lookup;
 mod organize;
 mod right;
 
@@ -464,6 +465,9 @@ impl App {
         }
         if hit(Modifiers::COMMAND, Key::G) {
             self.open_editor(self.cursor.0, 0);
+        }
+        if hit(Modifiers::COMMAND, Key::L) {
+            self.look_up(ctx, self.cursor.0);
         }
         if hit(Modifiers::COMMAND, Key::P) {
             self.dialog = Some(Dialog::Properties(self.cursor.0));

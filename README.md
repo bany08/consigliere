@@ -91,6 +91,8 @@ Ein Ordner lässt sich gleich mitgeben: `./target/release/consigliere ~/Musik`
 4. Mit ▶ in den Ausschnitt hineinhören und bei Bedarf den Beginn verschieben.
 5. Rechts Zielordner, Länge und Format wählen, dann **Ausschnitte erstellen**.
 
+Bei einzelnen Liedern hilft 🔎 weiter, siehe unten.
+
 Vorgegeben sind 60 Sekunden ab 0:30, sanft ein- und ausgeblendet. Die Dateinamen können aus Künstler und
 Titel bestehen oder nur aus einer Nummer, die nichts verrät. Die Lieder selbst werden dabei nicht verändert.
 
@@ -101,6 +103,24 @@ Nr;Dateiname;Titel;Künstler;Jahr;Film/Serie;Genre
 ```
 
 Weitere Ausschnitte werden hinten angehängt.
+
+### Zum Lied nachschlagen
+
+Stammt eine Datei von einem Sampler, stehen darin oft Jahr und Album des Samplers. Das Fenster **Zum Lied nachschlagen**
+zeigt, was es über das Lied selbst gibt. Es öffnet sich mit 🔎 neben dem Lied, mit einem Rechtsklick in der Liste oder
+mit Strg+L.
+
+![Zum Lied nachschlagen](docs/nachschlagen.png)
+
+*Text im Bild: Artikel [„Eye of the Tiger (Lied)“](https://de.wikipedia.org/wiki/Eye_of_the_Tiger_(Lied)), Wikipedia,
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.de)*
+
+- **Links** stehen die Veröffentlichungen laut MusicBrainz, die älteste zuerst. Grün ist, was im ersten Jahr
+  erschien (ohne Sampler), und das erste reguläre Album. **Jahr** übernimmt nur das Jahr, **Album + Jahr** auch das Album. Das Titelbild bleibt dabei, wie es ist.
+- **Rechts** steht der Wikipedia-Artikel über das Lied, falls es einen gibt.
+- **Oben** öffnen Knöpfe die passende Suche bei Google, Wikipedia, Discogs oder YouTube im eigenen Browser.
+
+Alles lässt sich dort auch von Hand ändern. In die Datei kommt es wie immer erst mit **Aktualisieren**.
 
 ### Gut zu wissen
 
@@ -123,7 +143,9 @@ Weitere Ausschnitte werden hinten angehängt.
 - Gelöschte und ersetzte Dateien landen im Papierkorb.
 - Ins Internet geht das Programm nur für die Suche. Gesendet werden die Suchwörter, zum Beispiel Künstler und
   Titel, an [MusicBrainz](https://musicbrainz.org); Titelbilder kommen vom
-  [Cover Art Archive](https://coverartarchive.org). Musikdateien werden nie übertragen.
+  [Cover Art Archive](https://coverartarchive.org). „Zum Lied nachschlagen“ fragt außerdem
+  [Wikipedia](https://www.wikipedia.org). Google, Discogs und YouTube erfahren die Suchwörter erst, wenn man dort auf den
+  jeweiligen Knopf drückt. Musikdateien werden nie übertragen.
 
 ## Stand
 

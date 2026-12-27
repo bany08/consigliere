@@ -1,4 +1,5 @@
 //! Album information and first releases from MusicBrainz, covers from the Cover Art Archive.
+//! Articles about songs come from Wikipedia.
 //! Only the words of a search are sent: artist and album, or artist and title.
 
 use std::collections::{BTreeMap, HashMap};
@@ -50,7 +51,7 @@ pub struct Album {
     pub credits: Vec<(String, String)>,
 }
 
-/// The server asks for at most one request per second.
+/// The servers ask for at most about one request per second.
 fn wait_turn() {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -64,7 +65,7 @@ fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).user_agent(AGENT).build().into()
 }
 
-/// A busy server answers 503. Then the question is repeated up to five times,
+/// A busy server answers 503, or 429 if it was asked too often. Then the question is repeated up to five times,
 /// each time after twice the pause (it asks for at least one second).
 fn get(url: &str, query: &[(&str, &str)]) -> Result<Value> {
     let mut pause = 1;
@@ -75,12 +76,23 @@ fn get(url: &str, query: &[(&str, &str)]) -> Result<Value> {
             request = request.query(k, v);
         }
         match request.call() {
-            Ok(mut r) => return r.body_mut().read_json().map_err(|e| e.to_string()),
-            Err(ureq::Error::StatusCode(503)) if pause <= 16 => {
+            Ok(mut r) => {
+                let v: Value = r.body_mut().read_json().map_err(|e| e.to_string())?;
+                // Wikipedia reports problems inside a regular answer.
+                match v["error"]["code"].as_str() {
+                    None => return Ok(v),
+                    Some(_) if pause <= 16 => {
+                        std::thread::sleep(Duration::from_secs(pause));
+                        pause *= 2;
+                    }
+                    Some(code) => return Err(format!("{}: {code}", tr("Der Dienst meldet einen Fehler", "The service reports an error"))),
+                }
+            }
+            Err(ureq::Error::StatusCode(429 | 503)) if pause <= 16 => {
                 std::thread::sleep(Duration::from_secs(pause));
                 pause *= 2;
             }
-            Err(ureq::Error::StatusCode(503)) => {
+            Err(ureq::Error::StatusCode(429 | 503)) => {
                 return Err(tr("Der Dienst ist gerade überlastet. Bitte später noch einmal versuchen.", "The service is busy. Please try again later.").into())
             }
             Err(e) => return Err(e.to_string()),
@@ -113,11 +125,16 @@ pub fn album(id: &str) -> Result<Album> {
 /// before `known`. Asking only for earlier ones keeps the answers small; a busy server
 /// refuses large ones first.
 pub fn first_year(artist: &str, title: &str, known: Option<u32>) -> Result<Option<u32>> {
-    let (title, artist) = (plain_title(title), main_artist(artist));
-    if letters(&title).is_empty() || letters(&artist).is_empty() {
+    look_back(&main_artist(artist), &plain_title(title), known, |_| true)
+}
+
+/// Asks for earlier and earlier releases until there are none. `each` sees every answer
+/// and can stop the search.
+fn look_back(artist: &str, title: &str, known: Option<u32>, mut each: impl FnMut(&Value) -> bool) -> Result<Option<u32>> {
+    if letters(title).is_empty() || letters(artist).is_empty() {
         return Ok(None);
     }
-    let query = format!("recording:{} AND artist:{} AND status:official", quoted(&title), quoted(&artist));
+    let query = song_query(artist, title);
     let mut best = None;
     let mut seen = Years::new();
     for _ in 0..6 {
@@ -125,7 +142,10 @@ pub fn first_year(artist: &str, title: &str, known: Option<u32>) -> Result<Optio
         let until = best.or(known).map_or(2100, |y| y.saturating_sub(1));
         let query = format!("{query} AND firstreleasedate:[1880 TO {until}]");
         let v = get(&format!("{SERVER}/recording/"), &[("query", &query), ("limit", "25"), ("fmt", "json")])?;
-        collect_years(&v, &artist, &title, &mut seen);
+        collect_years(&v, artist, title, &mut seen);
+        if !each(&v) {
+            break;
+        }
         let Some(y) = earliest(&seen).filter(|y| best.or(known).is_none_or(|b| *y < b)) else { break };
         best = Some(y);
         // The answer was complete, so there is nothing earlier.
@@ -134,6 +154,223 @@ pub fn first_year(artist: &str, title: &str, known: Option<u32>) -> Result<Optio
         }
     }
     Ok(best)
+}
+
+fn song_query(artist: &str, title: &str) -> String {
+    format!("recording:{} AND artist:{} AND status:official", quoted(title), quoted(artist))
+}
+
+/// Something a song was released on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Appearance {
+    pub title: String,
+    /// Whose record it is; "Various Artists" for most samplers.
+    pub artist: String,
+    pub date: String,
+    /// "Album", "Single" and so on, as the server calls it.
+    pub(crate) kind: String,
+    /// "Compilation", "Live" and so on.
+    pub(crate) more: Vec<String>,
+    /// Number on the record and how many there are.
+    pub track: Option<(u64, u64)>,
+    pub disc: u64,
+}
+
+impl Appearance {
+    pub fn year(&self) -> &str {
+        self.date.get(..4).unwrap_or_default()
+    }
+
+    pub fn is_sampler(&self) -> bool {
+        self.artist == "Various Artists" || self.more.iter().any(|m| m == "Compilation" || m == "DJ-mix")
+    }
+
+    /// A regular album, for which songs are recorded.
+    pub fn is_album(&self) -> bool {
+        self.kind == "Album" && !self.is_sampler() && self.more.iter().all(|m| m == "Soundtrack")
+    }
+
+    pub fn kind(&self) -> String {
+        if self.is_sampler() {
+            return "Sampler".into();
+        }
+        let first = if self.kind == "Other" { "" } else { &self.kind };
+        [first].into_iter().chain(self.more.iter().map(String::as_str)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// What a song was released on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Records {
+    /// The oldest first.
+    pub list: Vec<Appearance>,
+    pub first: Option<u32>,
+    /// The service gave up halfway, so there may be older ones.
+    pub partial: bool,
+}
+
+/// Collects what a song was released on. `hints` are years in which it may have come out, the best first.
+pub fn appearances(artist: &str, title: &str, hints: &[u32], go_on: impl Fn() -> bool) -> Result<Records> {
+    let (artist, title) = (main_artist(artist), plain_title(title));
+    let mut found = HashMap::new();
+    let first = first_records(&artist, &title, hints, &go_on, &mut found);
+    if let (Err(e), true) = (&first, found.is_empty()) {
+        return Err(e.clone());
+    }
+    let mut list: Vec<Appearance> = found.into_values().collect();
+    list.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.title.cmp(&b.title)));
+    Ok(Records { list, partial: first.is_err(), first: first.unwrap_or_default() })
+}
+
+/// The year of the first release. On the way there, the records are collected.
+fn first_records(artist: &str, title: &str, hints: &[u32], go_on: &impl Fn() -> bool, found: &mut HashMap<String, Appearance>) -> Result<Option<u32>> {
+    if letters(title).is_empty() || letters(artist).is_empty() {
+        return Ok(None);
+    }
+    // Questions about few years are answered even by a busy server. They also find single
+    // and album of the first years, which can be missing among many samplers.
+    let around = |year: u32, found: &mut HashMap<String, Appearance>| -> Result<Option<u32>> {
+        let query = format!("{} AND firstreleasedate:[{year} TO {}]", song_query(artist, title), year + 1);
+        let v = get(&format!("{SERVER}/recording/"), &[("query", &query), ("limit", "25"), ("fmt", "json")])?;
+        collect_appearances(&v, artist, title, found);
+        let mut seen = Years::new();
+        collect_years(&v, artist, title, &mut seen);
+        Ok(earliest(&seen))
+    };
+    // A hint can be wrong, then the search starts again without it.
+    for hint in hints.iter().copied().map(Some).chain([None]) {
+        let there = match hint {
+            Some(y) => around(y, found)?,
+            None => None,
+        };
+        if !go_on() {
+            break;
+        }
+        let earlier = look_back(artist, title, there.or(hint), |v| {
+            collect_appearances(v, artist, title, found);
+            go_on()
+        })?;
+        if let Some(y) = earlier.filter(|_| go_on()) {
+            around(y, found)?;
+        }
+        if let Some(y) = earlier.or(there) {
+            return Ok(Some(y));
+        }
+    }
+    Ok(None)
+}
+
+/// Every record once, with its earliest edition.
+fn collect_appearances(v: &Value, artist: &str, title: &str, found: &mut HashMap<String, Appearance>) {
+    for song in matching(v, artist, title) {
+        for r in list(&song["releases"]).iter().filter(|r| matches!(r["status"].as_str(), None | Some("Official"))) {
+            let dates = [&r["date"]].into_iter().chain(list(&r["release-events"]).iter().map(|e| &e["date"]));
+            let Some(date) = dates.filter(|d| year(d).is_some()).map(s).min() else { continue };
+            let group = &r["release-group"];
+            let medium = &list(&r["media"]).first().unwrap_or(&Value::Null);
+            let by = if r["artist-credit"].is_array() { &r["artist-credit"] } else { &song["artist-credit"] };
+            let new = Appearance {
+                title: s(&r["title"]),
+                artist: credit(by),
+                date,
+                kind: s(&group["primary-type"]),
+                more: list(&group["secondary-types"]).iter().map(s).collect(),
+                track: medium["track-offset"].as_u64().zip(medium["track-count"].as_u64()).map(|(n, all)| (n + 1, all)),
+                disc: medium["position"].as_u64().unwrap_or(1),
+            };
+            let id = [&group["id"], &r["id"]].into_iter().map(s).find(|i| !i.is_empty()).unwrap_or_default();
+            match found.get(&id) {
+                Some(old) if old.date <= new.date => {}
+                _ => {
+                    found.insert(id, new);
+                }
+            }
+        }
+    }
+}
+
+/// An article about a song.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Article {
+    pub title: String,
+    pub text: String,
+    pub url: String,
+}
+
+impl Article {
+    /// The first year in the opening words, mostly that of the release.
+    pub fn year(&self) -> Option<u32> {
+        static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:19|20)\d\d\b").expect("fixed pattern"));
+        let start: String = self.text.chars().take(600).collect();
+        YEAR.find(&start)?.as_str().parse().ok()
+    }
+}
+
+/// The article about a song in the given language ("de", "en"), if there is one.
+pub fn article(artist: &str, title: &str, language: &str) -> Result<Option<Article>> {
+    let (artist, title) = (main_artist(artist), plain_title(title));
+    if letters(&title).is_empty() || letters(&artist).is_empty() {
+        return Ok(None);
+    }
+    let server = format!("https://{language}.wikipedia.org/w/api.php");
+    let words = format!("intitle:{} {artist}", quoted(&title));
+    let common = [("action", "query"), ("format", "json"), ("formatversion", "2"), ("explaintext", "1")];
+    let mut query = common.to_vec();
+    query.extend([("generator", "search"), ("gsrsearch", &words), ("gsrlimit", "6"), ("prop", "extracts|info|pageprops"), ("ppprop", "disambiguation")]);
+    query.extend([("exintro", "1"), ("exlimit", "max"), ("inprop", "url")]);
+    let Some((id, mut found)) = best_article(&get(&server, &query)?, &artist, &title) else { return Ok(None) };
+    let mut query = common.to_vec();
+    query.extend([("pageids", id.as_str()), ("prop", "extracts")]);
+    let whole = s(&list(&get(&server, &query)?["query"]["pages"]).first().unwrap_or(&Value::Null)["extract"]);
+    if !whole.is_empty() {
+        found.text = whole;
+    }
+    Ok(Some(found))
+}
+
+/// Songs share their names with albums and films, so the beginning of the text decides.
+fn best_article(v: &Value, artist: &str, title: &str) -> Option<(String, Article)> {
+    static SONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\blied\b|song\b|\bsingle\b|ballade\b|\bballad\b|instrumental").expect("fixed pattern"));
+    static OTHER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)album\b|kompilation|compilation|soundtrack|\bfilm|musical\b").expect("fixed pattern"));
+    let (artist, title) = (letters(artist), letters(title));
+    let mut best: Option<(i32, String, Article)> = None;
+    for p in list(&v["query"]["pages"]).iter().filter(|p| p["pageprops"]["disambiguation"].is_null()) {
+        let (name, text) = (s(&p["title"]), s(&p["extract"]));
+        let (short, remark) = name.split_once(" (").unwrap_or((&name, ""));
+        if letters(short) != title && letters(&name) != title || !letters(&format!("{name} {text}")).contains(&artist) {
+            continue;
+        }
+        let start: String = text.chars().take(200).collect();
+        let place = |r: &Regex| r.find(&start).map(|m| m.start());
+        let points = 4 * i32::from(SONG.is_match(remark)) - 4 * i32::from(OTHER.is_match(remark))
+            + match (place(&SONG), place(&OTHER)) {
+                (Some(a), Some(b)) if a > b => -1,
+                (Some(_), _) => 2,
+                (None, _) => -2,
+            };
+        if points > 0 && best.as_ref().is_none_or(|b| b.0 < points) {
+            best = Some((points, p["pageid"].to_string(), Article { title: name.clone(), text, url: s(&p["fullurl"]) }));
+        }
+    }
+    best.map(|(_, id, a)| (id, a))
+}
+
+/// Address of a search page with these words.
+pub fn address(start: &str, words: &str) -> String {
+    let mut out = start.to_string();
+    for b in words.trim().bytes() {
+        match b {
+            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'.' | b'_' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out += &format!("%{b:02X}"),
+        }
+    }
+    out
+}
+
+/// Artist and title without additions, for a search on the web.
+pub fn words(artist: &str, title: &str) -> String {
+    format!("{} {}", main_artist(artist), plain_title(title)).trim().to_string()
 }
 
 /// The broad style of an artist, from the styles people voted for at the server.
@@ -226,19 +463,26 @@ fn earliest(seen: &Years) -> Option<u32> {
     (0..years.len()).find(|&i| !lonely(i)).map(|i| years[i].0)
 }
 
-fn collect_years(v: &Value, artist: &str, title: &str, seen: &mut Years) {
+fn year(v: &Value) -> Option<u32> {
+    v.as_str()?.get(..4)?.parse().ok().filter(|y| *y >= 1880)
+}
+
+/// The studio recordings of this song by this artist in an answer.
+fn matching<'a>(v: &'a Value, artist: &str, title: &str) -> impl Iterator<Item = &'a Value> {
     let (artist, title) = (letters(artist), letters(title));
-    let year = |v: &Value| v.as_str()?.get(..4)?.parse::<u32>().ok().filter(|y| *y >= 1880);
-    let matching = list(&v["recordings"])
+    list(&v["recordings"])
         .iter()
-        .filter(|r| letters(&plain_title(&s(&r["title"]))) == title)
-        .filter(|r| {
+        .filter(move |r| letters(&plain_title(&s(&r["title"]))) == title)
+        .filter(move |r| {
             let names = list(&r["artist-credit"]);
             letters(&credit(&r["artist-credit"])) == artist || names.iter().any(|a| [&a["name"], &a["artist"]["name"]].iter().any(|n| letters(&s(n)) == artist))
         })
         // The title of a concert recording does not tell, only this remark.
-        .filter(|r| !s(&r["disambiguation"]).to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == "live"));
-    for r in matching {
+        .filter(|r| !s(&r["disambiguation"]).to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == "live"))
+}
+
+fn collect_years(v: &Value, artist: &str, title: &str, seen: &mut Years) {
+    for r in matching(v, artist, title) {
         let mut years: Vec<u32> = list(&r["releases"])
             .iter()
             .filter_map(|x| year(&x["date"]).into_iter().chain(list(&x["release-events"]).iter().filter_map(|e| year(&e["date"]))).min())
@@ -412,6 +656,52 @@ mod tests {
     }
 
     #[test]
+    fn records_are_told_apart() {
+        let on = |group: &str, title: &str, date: &str, kind: &str, more: &[&str], by: &str| {
+            json!({"id": title, "title": title, "date": date, "status": "Official", "artist-credit": [{"name": by}],
+                "release-group": {"id": group, "primary-type": kind, "secondary-types": more}, "media": [{"position": 1, "track-count": 10, "track-offset": 2}]})
+        };
+        let mut no_status = on("b", "Bootleg", "1981", "Album", &[], "Band");
+        no_status["status"] = json!("Bootleg");
+        let v = json!({"recordings": [{"id": "x", "title": "Lied", "artist-credit": [{"name": "Band"}], "releases": [
+            on("s", "Hits der 80er", "2004", "Album", &["Compilation"], "Various Artists"),
+            on("a", "Platte (Neuauflage)", "1999", "Album", &[], "Band"),
+            on("a", "Platte", "1982-06-08", "Album", &[], "Band"),
+            on("l", "In der Halle", "1983", "Album", &["Live"], "Band"),
+            on("e", "Lied", "1982-05", "Single", &[], "Band"),
+            no_status,
+        ]}]});
+        let mut found = HashMap::new();
+        collect_appearances(&v, "Band", "Lied", &mut found);
+        let mut list: Vec<_> = found.into_values().map(|a| (a.date.clone(), a.title.clone(), a.kind(), a.is_album(), a.track)).collect();
+        list.sort();
+        let row = |d: &str, t: &str, k: &str, album| (d.to_string(), t.to_string(), k.to_string(), album, Some((3, 10)));
+        assert_eq!(list, [
+            row("1982-05", "Lied", "Single", false), row("1982-06-08", "Platte", "Album", true),
+            row("1983", "In der Halle", "Album, Live", false), row("2004", "Hits der 80er", "Sampler", false),
+        ]);
+    }
+
+    #[test]
+    fn the_article_about_the_song_is_chosen() {
+        let page = |id: u32, title: &str, text: &str| json!({"pageid": id, "title": title, "extract": text, "fullurl": "u"});
+        let best = |pages: Vec<Value>, artist: &str, title: &str| best_article(&json!({"query": {"pages": pages}}), artist, title).map(|b| b.0);
+        assert_eq!(best(vec![
+            page(1, "Lied", "Lied erschien 1982 als drittes Album von Band."),
+            page(2, "Lied (Lied)", "Lied ist ein Lied der Rockband Band."),
+        ], "Band", "Lied"), Some("2".into()));
+        // Another artist, another title, only the film.
+        assert_eq!(best(vec![page(1, "Lied", "Lied ist ein Popsong von Andere.")], "Band", "Lied"), None);
+        assert_eq!(best(vec![page(1, "Lied zwei", "Ein Popsong von Band.")], "Band", "Lied"), None);
+        assert_eq!(best(vec![page(1, "Lied (Film)", "Lied ist ein Film über Band mit dem Song Lied.")], "Band", "Lied"), None);
+        assert_eq!(best(vec![page(1, "Lied", "Lied ist ein Rocksong, der als Auskopplung aus dem Album X von Band erschien.")], "Band", "Lied"), Some("1".into()));
+        assert_eq!(address("https://x/?q=", " Größe & Co "), "https://x/?q=Gr%C3%B6%C3%9Fe+%26+Co");
+        let year = |t: &str| Article { text: t.into(), ..Default::default() }.year();
+        assert_eq!((year("Das Lied erschien im Mai 1982, 2004 noch einmal."), year("Ein Lied, 19 Wochen auf Platz 1.")), (Some(1982), None));
+        assert_eq!(words("A feat. B", "Lied (Remastered 2009)"), "A Lied");
+    }
+
+    #[test]
     fn styles_become_broad_genres() {
         for (style, genre) in [
             ("hip hop", Some("Hip-Hop")), ("pop rap", Some("Hip-Hop")), ("europop", Some("Pop")), ("synth-pop", Some("Pop")), ("pop punk", Some("Punk")),
@@ -462,6 +752,32 @@ mod tests {
             wrong += u32::from(!good);
         }
         assert_eq!(wrong, 0);
+    }
+
+    fn look_up(artist: &str, title: &str, year: u32, album: &str) {
+        let a = article(artist, title, "de").unwrap().unwrap_or_else(|| panic!("no article about {title}"));
+        println!("{}: {} letters, {:?}, {}", a.title, a.text.len(), a.year(), a.url);
+        let hints: Vec<u32> = a.year().into_iter().collect();
+        let Records { list, first, partial } = appearances(artist, title, &hints, || true).unwrap();
+        println!("{title}: {} records, first {first:?}, partial {partial}", list.len());
+        for x in list.iter().take(8) {
+            println!("  {} {} [{}] {} {:?}", x.date, x.title, x.kind(), x.artist, x.track);
+        }
+        assert_eq!(list.iter().find(|x| x.is_album()).unwrap().title, album);
+        assert!(partial || first == Some(year));
+    }
+
+    /// These ask the real servers, see below.
+    #[test]
+    #[ignore]
+    fn live_song_survivor() {
+        look_up("Survivor", "Eye of the Tiger", 1982, "Eye of the Tiger");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_song_toto() {
+        look_up("Toto", "Africa", 1982, "Toto IV");
     }
 
     /// Asks the real servers. Run with `cargo test live -- --ignored`.
