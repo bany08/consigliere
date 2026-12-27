@@ -98,7 +98,7 @@ Ein Ordner lässt sich gleich mitgeben: `./target/release/consigliere ~/Musik`
 2. Die gewünschten Lieder ankreuzen, oder **Alle ankreuzen**.
 3. **🌐 Jahre und Genres suchen** ergänzt das Jahr der ersten Veröffentlichung und fehlende Genres.
    Titel und Künstler müssen dafür ausgefüllt sein. Gefundenes erscheint blau und lässt sich ändern.
-4. Mit ▶ in den Ausschnitt hineinhören und bei Bedarf den Beginn verschieben.
+4. Mit ▶ in den Ausschnitt hineinhören und bei Bedarf Beginn und Länge ändern.
 5. Rechts Zielordner, Länge und Format wählen, dann **Ausschnitte erstellen**.
 
 Bei einzelnen Liedern hilft 🔎 weiter, siehe unten.
@@ -114,6 +114,11 @@ Nr;Dateiname;Titel;Künstler;Jahr;Film/Serie;Genre
 ```
 
 Weitere Ausschnitte werden hinten angehängt.
+
+Beginn und Länge jedes Lieds merkt sich das Programm, sobald man sie ändert oder den Ausschnitt erstellt, auch nach dem
+Beenden. So entsteht beim nächsten Mal derselbe Ausschnitt, oder ein geänderter. **Eigene Zeiten zurücksetzen** vergisst
+sie für die angekreuzten Lieder. Gespeichert wird das in den Einstellungen des Programms, nicht in den Musikdateien. Ein
+außerhalb des Programms umbenanntes Lied wird nur wiedererkannt, wenn es eine Kennung für das Online-Quiz hat.
 
 ### Export für ein Online-Quiz
 

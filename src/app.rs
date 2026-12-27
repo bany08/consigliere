@@ -673,6 +673,10 @@ pub struct App {
     pub quick: Option<(PathBuf, Vec<Pic>)>,
     /// Choices for excerpts by song; they outlast a change of folder.
     pub clips: HashMap<PathBuf, clip::Mark>,
+    /// Start or length of an excerpt has changed since they were saved.
+    pub clips_changed: bool,
+    /// Why the saved ones could not be read; then they are not replaced either.
+    clips_error: Option<String>,
     pub player: Option<clip::Player>,
     pub quitting: bool,
     pub remember: bool,
@@ -692,6 +696,10 @@ impl App {
         let (lib, lib_error) = match Library::load(&library_file()) {
             Ok(l) => (l, None),
             Err(e) => (Library::default(), Some(e)),
+        };
+        let (clips, clips_error) = match clip::load_times(&times_file()) {
+            Ok(l) => (l.into_iter().map(|t| (t.path, clip::Mark { start: t.start, seconds: t.seconds, id: t.id, ..Default::default() })).collect(), None),
+            Err(e) => (HashMap::new(), Some(e)),
         };
         let mut app = App {
             goto: s.folder.to_string_lossy().into_owned(),
@@ -733,19 +741,58 @@ impl App {
             show_filter: true,
             textures: HashMap::new(),
             quick: None,
-            clips: HashMap::new(),
+            clips,
+            clips_changed: false,
+            clips_error,
             player: None,
             quitting: false,
             remember,
             s,
         };
+        if let Some(e) = app.clips_error.clone() {
+            app.note(format!("{}: {e}", tr("Gemerkte Zeiten der Ausschnitte nicht lesbar", "Saved times of the excerpts cannot be read")));
+        }
         if (given || app.s.auto_scan) && app.s.folder.is_dir() {
             app.scan(ctx);
         }
         app
     }
 
+    /// Keeps start and length of the excerpts, in the settings of the program and not in the songs.
+    pub fn save_times(&mut self) {
+        if !std::mem::take(&mut self.clips_changed) || !self.remember || self.clips_error.is_some() {
+            return;
+        }
+        if let Err(e) = clip::save_times(&times_file(), &self.clips) {
+            self.note(format!("{}: {e}", tr("Zeiten der Ausschnitte nicht gespeichert", "Times of the excerpts not saved")));
+        }
+    }
+
+    /// A song has moved; what was chosen for its excerpt goes along.
+    fn clip_moved(&mut self, from: &Path, to: &Path) {
+        if let Some(m) = self.clips.remove(from) {
+            self.clips_changed |= m.has_times();
+            self.clips.insert(to.to_path_buf(), m);
+        }
+    }
+
+    /// New rows: times are found again by the mark, if the file has another name now.
+    fn know_clips(&mut self, from: usize) {
+        for r in &self.rows[from..] {
+            let Ok(Some(id)) = quiz::id_of(&r.data.user) else { continue };
+            let known = self.clips.get(&r.data.path).is_some_and(|m| m.id.as_ref() == Some(&id));
+            let other = if known { None } else { self.clips.values().find(|m| m.has_times() && m.id.as_ref() == Some(&id)).map(|m| (m.start, m.seconds)) };
+            let m = self.clips.entry(r.data.path.clone()).or_default();
+            m.is_song(Some(id));
+            if let (Some((start, seconds)), false) = (other, m.has_times()) {
+                (m.start, m.seconds) = (start, seconds);
+                self.clips_changed = true;
+            }
+        }
+    }
+
     pub fn save_all(&mut self) {
+        self.save_times();
         if !self.remember {
             return;
         }
@@ -1146,9 +1193,7 @@ impl App {
             match files::rename(&new, &old) {
                 Ok(()) => {
                     n += 1;
-                    if let Some(m) = self.clips.remove(&new) {
-                        self.clips.insert(old.clone(), m);
-                    }
+                    self.clip_moved(&new, &old);
                     for r in self.rows.iter_mut().filter(|r| r.data.path == new) {
                         r.data.path = old.clone();
                         r.result = None;
@@ -1910,6 +1955,21 @@ impl App {
         self.clips.get(&row.data.path).is_some_and(|m| m.on)
     }
 
+    /// Checked songs with a start or length of their own.
+    pub fn own_times(&self) -> usize {
+        self.rows.iter().filter_map(|r| self.clips.get(&r.data.path)).filter(|m| m.on && m.has_times()).count()
+    }
+
+    /// The general start and length count again for the checked songs.
+    pub fn forget_times(&mut self) {
+        for r in &self.rows {
+            if let Some(m) = self.clips.get_mut(&r.data.path).filter(|m| m.on) {
+                (m.start, m.seconds) = (None, None);
+            }
+        }
+        self.clips_changed = true;
+    }
+
     pub fn mark_clips(&mut self, on: bool) {
         for r in &self.rows {
             self.clips.entry(r.data.path.clone()).or_default().on = on;
@@ -2030,8 +2090,10 @@ impl App {
 
     /// Where the excerpt of this row starts and how long it is, in seconds.
     pub fn clip_window(&self, row: &Row) -> (f64, f64) {
-        let start = self.clips.get(&row.data.path).and_then(|m| m.start).unwrap_or(self.s.clips.start);
-        clip::window(row.data.audio.ms, start, self.s.clips.seconds)
+        let own = self.clips.get(&row.data.path);
+        let start = own.and_then(|m| m.start).unwrap_or(self.s.clips.start);
+        let seconds = own.and_then(|m| m.seconds).unwrap_or(self.s.clips.seconds);
+        clip::window(row.data.audio.ms, start, seconds)
     }
 
     /// Makes an excerpt of every checked row, with the values as they are on screen.
@@ -2239,7 +2301,9 @@ impl App {
             Msg::Progress(..) => {}
             Msg::Note(n) => self.note(n),
             Msg::Scanned(f) => {
+                let before = self.rows.len();
                 self.rows.extend(f.into_iter().map(Row::new));
+                self.know_clips(before);
                 self.number_rows();
             }
             Msg::Updated(i, result, moved) => {
@@ -2264,9 +2328,7 @@ impl App {
                     }
                 }
                 if let Some((from, to)) = &moved {
-                    if let Some(m) = self.clips.remove(from) {
-                        self.clips.insert(to.clone(), m);
-                    }
+                    self.clip_moved(from, to);
                 }
                 self.renamed_now.extend(moved);
                 self.quick = None;
@@ -2296,6 +2358,7 @@ impl App {
                     match r {
                         Ok(()) => {
                             if moving {
+                                self.clip_moved(&from, &to);
                                 if let Some(f) = self.lib.files.iter().find(|f| f.path == from).cloned() {
                                     self.lib.follow(&from, &FileData { path: to.clone(), ..f });
                                 }
@@ -2329,9 +2392,17 @@ impl App {
                 if let Err(e) = &r {
                     self.note(format!("{}: {e}", p.display()));
                 }
-                self.clips.entry(p).or_default().result = Some(r);
+                let m = self.clips.entry(p).or_default();
+                if r.is_ok() {
+                    // Made again, it is the same excerpt, even if the general times are others by then.
+                    m.start.get_or_insert(self.s.clips.start);
+                    m.seconds.get_or_insert(self.s.clips.seconds);
+                    self.clips_changed = true;
+                }
+                m.result = Some(r);
             }
             Msg::Marked(data) => {
+                self.clips.entry(data.path.clone()).or_default().is_song(quiz::id_of(&data.user).ok().flatten());
                 if let Some(row) = self.rows.iter_mut().find(|r| r.data.path == data.path) {
                     row.take_file(*data);
                 }
@@ -2414,6 +2485,10 @@ impl App {
 
 pub fn library_file() -> PathBuf {
     settings::folder().join("library.json")
+}
+
+fn times_file() -> PathBuf {
+    settings::folder().join("excerpts.json")
 }
 
 /// The columns of the library list.
@@ -2511,6 +2586,7 @@ mod tests {
         a.s = Settings { folder: dir.to_path_buf(), ..Default::default() };
         a.lib = Library::default();
         a.lib_error = None;
+        a.clips.clear();
         a.scan(&ctx);
         wait(&mut a);
         (ctx, a)
@@ -2715,6 +2791,30 @@ mod tests {
         let table = |n: &str| std::fs::read_to_string(folder.join(n)).unwrap();
         assert_eq!(table(quiz::SONGS), format!("id;interpret;titel;jahr;kategorien;quelle\r\n\"{id}\";\"Ä\";\"Anders\";\"1987\";\"Pop\";\"lang.flac\"\r\n"));
         assert_eq!(table(quiz::FACTS), format!("id;info;quelle\r\n\"{id}\";\"Sagt \"\"ja\"\"; oder\";\"https://x.de\"\r\n"));
+
+        // Both times are kept, for the same excerpt at the next export and under another name.
+        a.s.clips.start = 7;
+        a.s.clips.seconds = 9;
+        assert_eq!((a.clip_window(&a.rows[long]), a.own_times()), ((45.0, 20.0), 1));
+        let kept = dir.join("zeiten.json");
+        clip::save_times(&kept, &a.clips).unwrap();
+        let list = clip::load_times(&kept).unwrap();
+        let of_song = list.iter().find(|t| t.path == song).unwrap();
+        assert_eq!((of_song.id.as_deref(), of_song.start, of_song.seconds), (Some(id.as_str()), Some(45), Some(20)));
+        a.clips = [(dir.join("alter name.flac"), clip::Mark { start: Some(45), seconds: Some(20), id: Some(id.clone()), ..Default::default() })].into();
+        a.know_clips(0);
+        assert_eq!(a.clip_window(&a.rows[long]), (45.0, 20.0));
+        a.clips.get_mut(&song).unwrap().on = true;
+        a.forget_times();
+        assert_eq!((a.clip_window(&a.rows[long]), a.own_times()), ((7.0, 9.0), 0));
+        // Another song at the same place does not inherit them.
+        let mut m = clip::Mark { start: Some(1), id: Some("a".into()), ..Default::default() };
+        m.is_song(None);
+        assert!(m.has_times());
+        m.is_song(Some("b".into()));
+        assert!(!m.has_times());
+        std::fs::write(&kept, "kaputt").unwrap();
+        assert!(clip::load_times(&kept).is_err() && clip::load_times(&dir.join("fehlt")).unwrap().is_empty());
 
         // Excerpts for listening do not carry the mark or the facts.
         a.s.clips = clip::Options { seconds: 5, folder: out.clone(), ..Default::default() };

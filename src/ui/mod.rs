@@ -86,6 +86,9 @@ impl eframe::App for App {
             }
         }
         self.shortcuts(ctx);
+        if self.clips_changed && !ctx.input(|i| i.pointer.any_down()) {
+            self.save_times();
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {

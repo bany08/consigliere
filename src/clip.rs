@@ -1,5 +1,6 @@
 //! Short excerpts of songs, for example for a music quiz, with a list of what they are.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::LazyLock;
@@ -55,8 +56,56 @@ pub fn chosen<'a>(presets: &'a [Preset], o: &Options) -> Option<&'a Preset> {
 #[derive(Clone, Default)]
 pub struct Mark {
     pub on: bool,
+    /// Own start and length in seconds; without them the general ones count.
     pub start: Option<u32>,
+    pub seconds: Option<u32>,
+    /// The mark for the online quiz, by which a renamed file is found again.
+    pub id: Option<String>,
     pub result: Option<Result<PathBuf>>,
+}
+
+impl Mark {
+    pub fn has_times(&self) -> bool {
+        self.start.is_some() || self.seconds.is_some()
+    }
+
+    /// The file behind this path carries the mark `id`. If it was another song before,
+    /// its times do not count any more.
+    pub fn is_song(&mut self, id: Option<String>) {
+        if self.id.is_some() && id.is_some() && self.id != id {
+            (self.start, self.seconds) = (None, None);
+        }
+        self.id = id.or(self.id.take());
+    }
+}
+
+/// Start and length of one song as they are kept between two starts of the program.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Times {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u32>,
+}
+
+/// A file that cannot be read is reported, so that it is not replaced by an empty one.
+pub fn load_times(path: &Path) -> Result<Vec<Times>> {
+    match std::fs::read(path) {
+        Ok(t) => serde_json::from_slice(&t).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+pub fn save_times(path: &Path, clips: &HashMap<PathBuf, Mark>) -> Result<()> {
+    let mut list: Vec<Times> =
+        clips.iter().filter(|(_, m)| m.has_times()).map(|(p, m)| Times { path: p.clone(), id: m.id.clone(), start: m.start, seconds: m.seconds }).collect();
+    list.sort_by(|a, b| a.path.cmp(&b.path));
+    let text = serde_json::to_vec_pretty(&list).map_err(|e| e.to_string())?;
+    crate::library::write_safely(path, &text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Start and length in seconds, moved forward if the song would end too early.

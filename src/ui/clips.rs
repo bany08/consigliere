@@ -27,6 +27,11 @@ fn time(ui: &mut Ui, seconds: &mut u32, max: u32) -> bool {
     .changed()
 }
 
+/// General values are pale, those of the song itself are not.
+fn own_color(ui: &mut Ui, own: bool) {
+    ui.visuals_mut().override_text_color = Some(if own { colors::text() } else { colors::faint() });
+}
+
 /// Text box that fills its cell.
 fn input(ui: &mut Ui, value: &mut String, missing: bool, changed: bool) -> bool {
     let color = if changed { colors::changed() } else { colors::text() };
@@ -116,6 +121,8 @@ impl App {
         ui.add_space(4.0);
         let missing = self.clip_missing();
         let mut open = false;
+        let own = self.own_times();
+        let mut forget = false;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let o = &mut self.s.clips;
             caption(ui, tr("Wofür", "Purpose"));
@@ -135,10 +142,15 @@ impl App {
                 ui.end_row();
             });
             let hint = tr(
-                "Für jedes Lied lässt sich links ein eigener Beginn einstellen: Zahl ziehen oder anklicken und eintippen.",
-                "Every song can have its own start in the list: drag the number, or click and type.",
+                "Links lassen sich Beginn und Länge für jedes Lied einstellen: Zahl ziehen oder anklicken und eintippen. Consigliere merkt sich beides, auch für den nächsten Export.",
+                "Start and length can be set for every song in the list: drag the number, or click and type. Consigliere remembers both, also for the next export.",
             );
             ui.add(egui::Label::new(RichText::new(hint).weak()).wrap());
+            if own > 0 {
+                let hint = tr("Vergisst Beginn und Länge der angekreuzten Lieder. Dann gelten wieder die beiden Werte oben.", "Forgets start and length of the checked songs. Then the two values above count again.");
+                let t = format!("{} ({own})", tr("Eigene Zeiten zurücksetzen", "Reset own times"));
+                forget = ui.button(t).on_hover_text(hint).clicked();
+            }
             ui.checkbox(&mut o.fade, tr("Sanft ein- und ausblenden", "Fade in and out"));
             ui.add_space(6.0);
 
@@ -207,6 +219,9 @@ impl App {
             ui.add_space(8.0);
             open_folder(ui, o, &mut open);
         });
+        if forget {
+            self.forget_times();
+        }
         if open {
             let p = self.s.clips.folder.clone();
             open_external(self, &p);
@@ -234,7 +249,7 @@ impl App {
         let busy = self.busy();
         let (default, seconds, online) = (self.s.clips.start, self.s.clips.seconds, self.s.clips.online);
         let playing = self.player.as_ref().map(|p| p.path.clone());
-        let (rows, clips) = (&mut self.rows, &mut self.clips);
+        let (rows, clips, clips_changed) = (&mut self.rows, &mut self.clips, &mut self.clips_changed);
         egui::ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(1.0, 1.0);
             if busy {
@@ -248,11 +263,11 @@ impl App {
                 .column(Width::exact(28.0))
                 .column(Width::exact(30.0))
                 .column(Width::exact(32.0));
-            for w in [50.0, 48.0, 125.0, 100.0, 46.0, 74.0, 60.0, 105.0, 136.0] {
+            for w in [50.0, 46.0, 50.0, 113.0, 92.0, 46.0, 68.0, 56.0, 88.0, 136.0] {
                 t = t.column(Width::initial(w).at_least(34.0).resizable(true).clip(true));
             }
             t.header(21.0, |mut h| {
-                for name in ["", "", "", tr("Beginn", "Start"), tr("Dauer", "Duration"), tr("Titel", "Title"), tr("Künstler", "Artist"), tr("Jahr", "Year"), tr("Film/Serie", "Film/series"), "Genre", tr("Quelle", "Source"), tr("Ziel", "Target")] {
+                for name in ["", "", "", tr("Beginn", "Start"), tr("Länge", "Length"), tr("Gesamt", "Total"), tr("Titel", "Title"), tr("Künstler", "Artist"), tr("Jahr", "Year"), tr("Film/Serie", "Film/series"), "Genre", tr("Quelle", "Source"), tr("Ziel", "Target")] {
                     h.col(|ui| header(ui, name));
                 }
             })
@@ -290,10 +305,19 @@ impl App {
                     line.col(|ui| {
                         fill(ui, back);
                         // The latest start that still leaves room for the whole length.
-                        let last = clip::window(row.data.audio.ms, u32::MAX, seconds).0 as u32;
+                        let last = clip::window(row.data.audio.ms, u32::MAX, mark.seconds.unwrap_or(seconds)).0 as u32;
                         let mut start = mark.start.unwrap_or(default).min(last);
+                        own_color(ui, mark.start.is_some());
                         if time(ui, &mut start, last) {
                             new.start = Some(start);
+                        }
+                    });
+                    line.col(|ui| {
+                        fill(ui, back);
+                        let mut len = mark.seconds.unwrap_or(seconds);
+                        own_color(ui, mark.seconds.is_some());
+                        if ui.add(egui::DragValue::new(&mut len).range(5..=600).suffix(" s")).changed() {
+                            new.seconds = Some(len);
                         }
                     });
                     line.col(|ui| {
@@ -334,7 +358,9 @@ impl App {
                             }
                         });
                     }
-                    if new.on != mark.on || new.start != mark.start {
+                    let timed = new.start != mark.start || new.seconds != mark.seconds;
+                    *clips_changed |= timed;
+                    if new.on != mark.on || timed {
                         clips.insert(row.data.path.clone(), new);
                     }
                 });
