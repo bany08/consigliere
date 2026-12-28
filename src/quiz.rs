@@ -10,7 +10,9 @@ use crate::tags::{self, Changes, FileData, WriteSettings};
 
 pub const SONGS: &str = "songs.csv";
 pub const FACTS: &str = "infos.csv";
-const SONG_HEAD: &str = "id;interpret;titel;jahr;kategorien;quelle";
+const SONG_HEAD: &str = "id;interpret;titel;jahr;kategorien;quelle;film";
+/// Tables up to version 0.7.0 end before this column. They get it with the next export.
+const NEW_COLUMN: &str = ";film";
 const FACT_HEAD: &str = "id;info;quelle";
 
 /// All own fields of the quiz start like this. Excerpts never carry them.
@@ -141,7 +143,7 @@ pub fn set_facts(user: &mut Vec<(String, String)>, facts: &[Fact]) {
 // ------------------------------------------------------------ tables
 
 /// One line for the songs, if everything the quiz needs is there. `categories` are divided by semicolons.
-pub fn song_row(id: &str, artist: &str, title: &str, year: &str, categories: &str, song: &Path) -> Result<Vec<String>> {
+pub fn song_row(id: &str, artist: &str, title: &str, year: &str, categories: &str, film: &str, song: &Path) -> Result<Vec<String>> {
     let (artist, title) = (one_line(artist), one_line(title));
     if artist.is_empty() || title.is_empty() || year.is_empty() {
         return Err(tr("Für das Online-Quiz fehlt Titel, Künstler oder Jahr.", "The online quiz needs a title, an artist and a year.").into());
@@ -150,7 +152,7 @@ pub fn song_row(id: &str, artist: &str, title: &str, year: &str, categories: &st
         return Err(tr("Titel oder Künstler ist länger als 200 Zeichen.", "Title or artist is longer than 200 characters.").into());
     }
     let categories = categories.split([';', ',']).map(one_line).filter(|c| !c.is_empty()).collect::<Vec<_>>().join(",");
-    Ok(vec![id.into(), artist, title, year.into(), categories, file_name(song)])
+    Ok(vec![id.into(), artist, title, year.into(), categories, file_name(song), one_line(film)])
 }
 
 pub fn fact_rows(id: &str, user: &User) -> Result<Vec<Vec<String>>> {
@@ -171,9 +173,14 @@ fn file_name(p: &Path) -> String {
 fn own_table(path: &Path, head: &str) -> Option<Vec<Vec<String>>> {
     let text = String::from_utf8(std::fs::read(path).ok()?).ok()?;
     let mut rows = read_csv(&text, ';', '"');
-    let ours = rows.first()?.join(";") == head;
-    let columns = head.split(';').count();
-    ours.then(|| rows.split_off(1).into_iter().filter(|r| r.len() == columns).collect())
+    let found = rows.first()?.join(";");
+    let ours = found == head || head.strip_suffix(NEW_COLUMN) == Some(&found);
+    let (there, wanted) = (found.split(';').count(), head.split(';').count());
+    let filled = |mut r: Vec<String>| {
+        r.resize(wanted, String::new());
+        r
+    };
+    ours.then(|| rows.split_off(1).into_iter().filter(|r| r.len() == there).map(filled).collect())
 }
 
 /// Where a table is written: its own place, unless a foreign file is there.
@@ -279,7 +286,7 @@ mod tests {
     fn tables() {
         let dir = std::env::temp_dir().join(format!("consigliere-quiz-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let song = |id: &str, title: &str, genre: &str| song_row(id, "Ä; \"B\"", title, "1982", genre, Path::new("/x/Lied 1.flac")).unwrap();
+        let song = |id: &str, title: &str, genre: &str| song_row(id, "Ä; \"B\"", title, "1982", genre, if id == "a1" { "Film;\n \"X\"" } else { "" }, Path::new("/x/Lied 1.flac")).unwrap();
         let fact = |id: &str, t: &str| vec![id.to_string(), t.to_string(), String::new()];
         let kept = std::cell::Cell::new(0);
         let keep = |_: &Path| {
@@ -294,16 +301,21 @@ mod tests {
         let start = "\"Ä; \"\"B\"\"\"";
         assert_eq!(
             text(SONGS),
-            format!("{SONG_HEAD}\r\n\"a1\";{start};\"Eins neu\";\"1982\";\"Rock,Pop\";\"Lied 1.flac\"\r\n\"b2\";{start};\"Zwei\";\"1982\";\"\";\"Lied 1.flac\"\r\n\"c3\";{start};\"Drei\";\"1982\";\"\";\"Lied 1.flac\"\r\n")
+            format!("{SONG_HEAD}\r\n\"a1\";{start};\"Eins neu\";\"1982\";\"Rock,Pop\";\"Lied 1.flac\";\"Film; \"\"X\"\"\"\r\n\"b2\";{start};\"Zwei\";\"1982\";\"\";\"Lied 1.flac\";\"\"\r\n\"c3\";{start};\"Drei\";\"1982\";\"\";\"Lied 1.flac\";\"\"\r\n")
         );
         assert_eq!(text(FACTS), format!("{FACT_HEAD}\r\n\"b2\";\"Bleibt\";\"\"\r\n\"a1\";\"Neu\";\"\"\r\n"));
         assert_eq!(listed(&dir)["a1"][2], "Eins neu");
         for (artist, title, year) in [("", "T", "1982"), ("A", " ", "1982"), ("A", "T", ""), ("A", &"x".repeat(201), "1982")] {
-            assert!(song_row("a1", artist, title, year, "", Path::new("x")).is_err());
+            assert!(song_row("a1", artist, title, year, "", "", Path::new("x")).is_err());
         }
-        let row = |a: &str, t: &str, f: &str| song_row("a1", a, t, "1982", "", Path::new(f)).unwrap();
+        let row = |a: &str, t: &str, f: &str| song_row("a1", a, t, "1982", "", "", Path::new(f)).unwrap();
         assert!(is_other_song(&row("A", "T", "1.mp3"), &row("B", "U", "2.mp3")));
         assert!(!is_other_song(&row("A", "T", "1.mp3"), &row("a", "U", "2.mp3")) && !is_other_song(&row("A", "T", "1.mp3"), &row("B", "U", "1.mp3")));
+        // A table from before the film was exported goes on, with its songs and categories.
+        std::fs::write(dir.join(SONGS), "id;interpret;titel;jahr;kategorien;quelle\r\n\"a1\";\"A\";\"Eins\";\"1982\";\"Von Hand\";\"1.mp3\"\r\n\"b2\";\"B\";\"Zwei\";\"1983\";\"Pop\";\"2.mp3\"\r\n").unwrap();
+        assert_eq!(listed(&dir)["b2"].len(), 7);
+        assert_eq!(save_tables(&dir, &[song("a1", "Eins", "")], &[], keep).unwrap(), "songs.csv, infos.csv");
+        assert_eq!(text(SONGS), format!("{SONG_HEAD}\r\n\"a1\";{start};\"Eins\";\"1982\";\"Von Hand\";\"Lied 1.flac\";\"Film; \"\"X\"\"\"\r\n\"b2\";\"B\";\"Zwei\";\"1983\";\"Pop\";\"2.mp3\";\"\"\r\n"));
         // A foreign file stays.
         std::fs::write(dir.join(SONGS), "etwas anderes").unwrap();
         assert_eq!(save_tables(&dir, &[song("a1", "Eins", "")], &[], keep).unwrap(), "songs (2).csv, infos.csv");

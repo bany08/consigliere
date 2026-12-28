@@ -8,17 +8,40 @@ use eframe::egui::{self, collapsing_header::CollapsingState, Ui};
 use super::colors;
 use super::{caption, pick_folder, variable_menu};
 use crate::app::{natural, App, Confirmed, Page};
-use crate::filter::{operator_help, Preset, Rule, OPERATORS};
+use crate::filter::{self, operator_help, Preset, Rule, OPERATORS};
 use crate::i18n::tr;
 use crate::mask::{self, Kind};
 use crate::tags::TYPES;
 
-/// Shown instead of a list.
-pub fn nothing_fits() -> &'static str {
-    tr(
-        "Kein Dateiname in diesem Ordner passt zur Dateimaske.\nMit ✖ neben der Maske links unten erscheinen wieder alle Dateien.",
-        "No filename in this folder fits the file mask.\n✖ next to the mask at the lower left shows all files again.",
-    )
+/// Examples and rules for the filter.
+fn filter_help(ui: &mut Ui) {
+    ui.set_width(400.0);
+    caption(ui, tr("Beispiele", "Examples"));
+    egui::Grid::new("filter help").num_columns(4).spacing([14.0, 3.0]).show(ui, |ui| {
+        for t in [tr("Ziel", "Aim"), tr("Feld", "Field"), tr("Vergleich", "Compare"), tr("Wert", "Value")] {
+            ui.weak(t);
+        }
+        ui.end_row();
+        for (aim, r) in filter::examples() {
+            ui.label(aim);
+            ui.monospace(&r.field);
+            ui.monospace(&r.op);
+            if r.value.is_empty() {
+                ui.weak(tr("leer lassen", "leave empty"));
+            } else {
+                ui.monospace(&r.value);
+            }
+            ui.end_row();
+        }
+    });
+    ui.add_space(4.0);
+    for t in [
+        tr("Das Feld über den Knopf % am Anfang der Zeile wählen.", "Choose the field with the % button at the start of the row."),
+        tr("Beim Vergleich ? steht * für beliebigen Text, und Groß- und Kleinschreibung ist egal. Bei = muss alles genau stimmen.", "With ? the * stands for any text, upper or lower case does not matter. With = everything has to be exact."),
+        tr("Mehrere Zeilen: „und“ gehört enger zusammen als „oder“.", "Several rows: \"and\" binds stronger than \"or\"."),
+    ] {
+        ui.add(egui::Label::new(t).wrap());
+    }
 }
 
 fn roots() -> Vec<(String, PathBuf)> {
@@ -55,9 +78,10 @@ fn children(folder: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Table of filter rows; also used by the library.
-pub fn rules_editor(ui: &mut Ui, id: &str, rules: &mut Vec<Rule>) {
+/// Table of filter rows; also used by the library. Returns whether Enter was pressed in a row.
+pub fn rules_editor(ui: &mut Ui, id: &str, rules: &mut Vec<Rule>) -> bool {
     let mut remove = None;
+    let mut entered = false;
     let count = rules.len();
     for (i, r) in rules.iter_mut().enumerate() {
         ui.push_id((id, i), |ui| {
@@ -65,13 +89,14 @@ pub fn rules_editor(ui: &mut Ui, id: &str, rules: &mut Vec<Rule>) {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 variable_menu(ui, &mut r.field);
                 let room = (ui.available_width() - 92.0).max(80.0);
-                ui.add(egui::TextEdit::singleline(&mut r.field).desired_width(room * 0.45).hint_text(tr("Feld", "Field")));
+                let field = ui.add(egui::TextEdit::singleline(&mut r.field).desired_width(room * 0.45).hint_text(tr("Feld", "Field")));
                 egui::ComboBox::from_id_salt("op").width(40.0).selected_text(&r.op).show_ui(ui, |ui| {
                     for op in OPERATORS {
                         ui.selectable_value(&mut r.op, op.to_string(), format!("{op}   {}", operator_help(op)));
                     }
                 });
-                ui.add(egui::TextEdit::singleline(&mut r.value).desired_width(room * 0.5).hint_text(tr("Wert", "Value")));
+                let value = ui.add(egui::TextEdit::singleline(&mut r.value).desired_width(room * 0.5).hint_text(tr("Wert", "Value")));
+                entered |= (field.lost_focus() || value.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.small_button("✖").clicked() {
                     remove = Some(i);
                 }
@@ -91,6 +116,7 @@ pub fn rules_editor(ui: &mut Ui, id: &str, rules: &mut Vec<Rule>) {
     if rules.is_empty() || ui.small_button(tr("➕ Zeile", "➕ Row")).clicked() {
         rules.push(Rule::default());
     }
+    entered
 }
 
 impl App {
@@ -161,12 +187,18 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.add_space(4.0);
         let all = tr("Alle Musikdateien", "All music files");
+        let before = self.s.file_type;
         let name = |n: usize| if n == 0 { all } else { TYPES[n - 1].0 };
         egui::ComboBox::from_id_salt("type").width(ui.available_width()).selected_text(name(self.s.file_type)).show_ui(ui, |ui| {
             for n in 0..=TYPES.len() {
                 ui.selectable_value(&mut self.s.file_type, n, name(n));
             }
         });
+        if self.s.file_type != before && self.s.auto_scan {
+            self.read_again(&ctx);
+        } else if self.lists_folder() && self.s.file_type != self.type_used && ui.button(tr("Dateityp anwenden", "Apply file type")).clicked() {
+            self.read_again(&ctx);
+        }
         caption(ui, tr("Gehe zu Ordner", "Go to folder"));
         ui.horizontal(|ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut self.goto).desired_width(ui.available_width() - 62.0));
@@ -209,27 +241,84 @@ impl App {
             return;
         }
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.toggle_value(&mut self.s.filter_on, tr("⏷ Filter an", "⏷ Use filter"));
-            self.filter_presets(ui);
-            if ui.button("✖").on_hover_text(tr("Filter leeren", "Clear filter")).clicked() {
-                self.s.filters = vec![Rule::default()];
-                self.s.filter_on = false;
-            }
-        });
-        egui::ScrollArea::vertical().max_height(170.0).id_salt("filter").show(ui, |ui| rules_editor(ui, "filter", &mut self.s.filters));
+        self.filter_field(ui);
         ui.add_space(4.0);
     }
 
-    /// The list was read with a mask, so files may be missing in it.
-    pub(super) fn mask_hides(&self) -> bool {
-        !mask::describe(&self.mask_used).is_empty()
+    /// These pages show the songs of the folder.
+    fn lists_folder(&self) -> bool {
+        matches!(self.page, Page::Edit | Page::Clips)
+    }
+
+    fn read_again(&mut self, ctx: &egui::Context) {
+        if self.lists_folder() {
+            self.guarded(ctx, Confirmed::Scan);
+        }
+    }
+
+    fn filter_field(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        // Switched on or off, chosen or cleared: that counts at once.
+        let mut switched = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            switched = ui.toggle_value(&mut self.s.filter_on, tr("⏷ Filter an", "⏷ Use filter")).on_hover_text(tr("Filter ein- und ausschalten", "Switch the filter on and off")).clicked();
+            switched |= self.filter_presets(ui);
+            if ui.button("✖").on_hover_text(tr("Filter leeren", "Clear filter")).clicked() {
+                self.s.filters = vec![Rule::default()];
+                self.s.filter_on = false;
+                switched = true;
+            }
+            ui.menu_button("?", filter_help).response.on_hover_ui(filter_help);
+        });
+        let entered = egui::ScrollArea::vertical().max_height(170.0).id_salt("filter").show(ui, |ui| rules_editor(ui, "filter", &mut self.s.filters)).inner;
+        let (words, problem) = (filter::describe(&self.s.filters), filter::problem(&self.s.filters));
+        let small = |t: String, c| egui::Label::new(egui::RichText::new(t).size(11.5).color(c)).wrap();
+        if let Some(p) = &problem {
+            ui.add(small(p.clone(), colors::bad()));
+        } else if !words.is_empty() {
+            let (head, color) = if self.s.filter_on { (tr("Nur Lieder:", "Only songs:"), colors::changed()) } else { (tr("Filter ist aus. Eingestellt:", "Filter is off. Set to:"), colors::faint()) };
+            ui.add(small(format!("{head} {words}"), color));
+        }
+        if !self.lists_folder() {
+            return;
+        }
+        let waiting = self.filter_now() != self.filter_used;
+        let mut go = false;
+        if words.is_empty() {
+            // Only if the person kept the unsaved list when the filter was cleared.
+            go = waiting && ui.button(tr("Wieder alle Lieder zeigen", "Show all songs again")).clicked();
+        } else if waiting || !self.s.filter_on {
+            let button = ui.add_enabled(problem.is_none(), egui::Button::new(tr("Filter anwenden (Eingabetaste)", "Apply filter (Enter)")));
+            if button.clicked() || (entered && problem.is_none()) {
+                self.s.filter_on = true;
+                go = true;
+            }
+        }
+        if (go || switched) && problem.is_none() && self.filter_now() != self.filter_used {
+            self.read_again(&ctx);
+        }
+    }
+
+    /// Why the list is empty although there may be music in the folder.
+    pub(super) fn nothing_fits(&self) -> Option<String> {
+        let mut why = Vec::new();
+        if let Some(n) = self.type_used.checked_sub(1) {
+            why.push(format!("{} {}", tr("Dateityp", "File type"), TYPES[n].0));
+        }
+        for (hides, name) in [(!mask::describe(&self.mask_used).is_empty(), tr("Dateimaske", "File mask")), (!self.filter_used.is_empty(), "Filter")] {
+            if hides {
+                why.push(name.to_string());
+            }
+        }
+        let text = tr("Keine Datei in diesem Ordner passt zu: #.\nLinks unten lässt sich das ändern oder ausschalten.", "No file in this folder fits: #.\nThis can be changed or switched off at the lower left.");
+        (!why.is_empty()).then(|| text.replace('#', &why.join(" + ")))
     }
 
     /// Reads the folder again with the mask as it is now.
     fn use_mask(&mut self, ctx: &egui::Context) {
-        if matches!(self.page, Page::Edit | Page::Clips) && self.s.mask != self.mask_used {
-            self.guarded(ctx, Confirmed::Scan);
+        if self.s.mask != self.mask_used {
+            self.read_again(ctx);
         }
     }
 
@@ -249,7 +338,7 @@ impl App {
             }
         });
         let words = mask::describe(&self.s.mask);
-        let waiting = matches!(self.page, Page::Edit | Page::Clips) && self.s.mask != self.mask_used;
+        let waiting = self.lists_folder() && self.s.mask != self.mask_used;
         if !words.is_empty() {
             ui.add(egui::Label::new(egui::RichText::new(words).size(11.5).color(colors::changed())).wrap());
         }
@@ -342,12 +431,15 @@ impl App {
         picked
     }
 
-    fn filter_presets(&mut self, ui: &mut Ui) {
+    /// Returns whether one was chosen.
+    fn filter_presets(&mut self, ui: &mut Ui) -> bool {
+        let mut picked = false;
         ui.menu_button(tr("★ Vorlagen", "★ Presets"), |ui| {
             let mut remove = None;
             for (i, p) in self.s.filter_presets.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    if ui.button(&p.name).clicked() {
+                    if ui.button(&p.name).on_hover_text(filter::describe(&p.rules)).clicked() {
+                        picked = true;
                         self.s.filters = p.rules.clone();
                         self.s.filter_on = true;
                         ui.close();
@@ -369,6 +461,7 @@ impl App {
                 }
             }
         });
+        picked
     }
 }
 
@@ -403,10 +496,60 @@ mod tests {
         assert_eq!((a.s.mask.as_str(), a.rows.len()), ("*live*", 1));
         a.s.mask = "gibtesnicht".into();
         click(&mut a, "Maske anwenden (Eingabetaste)");
-        assert_eq!((a.rows.len(), a.mask_hides()), (0, true));
+        assert_eq!((a.rows.len(), a.nothing_fits().is_some()), (0, true));
         a.s.mask = "!live".into();
         click(&mut a, "Maske anwenden (Eingabetaste)");
         assert_eq!(a.rows.len(), all - 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_filter_is_explained_and_applied() {
+        let (dir, _) = crate::tags::tests::samples("filtered");
+        let (ctx, mut a) = crate::app::tests::app_in(&dir);
+        a.s.folder = dir.clone();
+        a.show_right = false;
+        let all = a.rows.len();
+        let mut time = 1.0;
+        let mut act = |a: &mut App, text: &str, press: bool| {
+            let pos = (0..4).filter_map(|_| frame(&ctx, a, &mut time, Vec::new(), text)).last().unwrap_or_else(|| panic!("{text} is not shown"));
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            for events in [vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]].into_iter().take(if press { 4 } else { 0 }) {
+                frame(&ctx, a, &mut time, events, "");
+            }
+            while a.busy() {
+                a.receive();
+            }
+        };
+        let rule = |field: &str, value: &str| Rule { field: field.into(), op: "=".into(), value: value.into(), or: false };
+        a.s.filters = vec![rule("%Z%", "mp3")];
+        act(&mut a, "Filter ist aus. Eingestellt: Dateityp ist „mp3“", false);
+        act(&mut a, "Filter anwenden (Eingabetaste)", true);
+        let some = a.rows.len();
+        assert!(a.s.filter_on && some > 0 && some < all);
+        act(&mut a, "Nur Lieder: Dateityp ist „mp3“", false);
+        // Off and on again count at once.
+        act(&mut a, "⏷ Filter an", true);
+        assert_eq!((a.s.filter_on, a.rows.len()), (false, all));
+        act(&mut a, "⏷ Filter an", true);
+        assert_eq!(a.rows.len(), some);
+        a.s.filters = vec![rule("%Z%", "xyz")];
+        act(&mut a, "Filter anwenden (Eingabetaste)", true);
+        assert_eq!(a.rows.len(), 0);
+        act(&mut a, "Keine Datei in diesem Ordner passt zu: Filter.\nLinks unten lässt sich das ändern oder ausschalten.", false);
+        // A mistake is named and changes nothing.
+        a.s.filters = vec![rule("Genre", "Rock")];
+        act(&mut a, "„Genre“ ist kein Feld. Mit % ein Feld wählen.", false);
+        act(&mut a, "Filter anwenden (Eingabetaste)", true);
+        assert_eq!(a.filter_used, [rule("%Z%", "xyz")]);
+        a.s.filters = vec![rule("%Z%", "mp3")];
+        act(&mut a, "?", true);
+        act(&mut a, "Lieder ohne Genre", false);
+        // The same help appears when the pointer rests on the button.
+        let (ctx, mut time) = (egui::Context::default(), 1.0);
+        let pos = (0..4).filter_map(|_| frame(&ctx, &mut a, &mut time, Vec::new(), "?")).last().unwrap();
+        frame(&ctx, &mut a, &mut time, vec![Event::PointerMoved(pos)], "");
+        assert!((0..30).any(|_| frame(&ctx, &mut a, &mut time, Vec::new(), "Lieder ohne Genre").is_some()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

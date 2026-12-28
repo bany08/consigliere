@@ -183,8 +183,8 @@ impl App {
                     stay = false;
                 }
                 let t = tr(
-                    "Doppelklick auf Künstler, Titel, Jahr, Genre oder Film ändert den Wert. In die Dateien kommt alles erst mit „Aktualisieren“ (F8). Ein anderes Jahr wird als Originaljahr eingetragen, das Jahr des Albums bleibt.",
-                    "Double click artist, title, year, genre or film to edit. \"Update\" (F8) writes to the files. Another year is entered as original year, the year of the album stays.",
+                    "Doppelklick auf Künstler, Titel, Jahr, Genre, Film oder Album ändert oder leert den Wert. In die Dateien kommt alles erst mit „Aktualisieren“ (F8). Ein anderes Jahr wird als Originaljahr eingetragen, das Jahr des Albums bleibt.",
+                    "Double click artist, title, year, genre, film or album to edit or empty it. \"Update\" (F8) writes to the files. Another year is entered as original year, the year of the album stays.",
                 );
                 ui.add(egui::Label::new(RichText::new(t).size(11.5).weak()).wrap());
             });
@@ -434,8 +434,6 @@ fn check_table(ui: &mut Ui, look: Look, editing: &mut Option<(PathBuf, usize, St
                         None => (names[f].as_str(), proposals[f].clone()),
                         Some(w) => (row.present(w), row.offers(w).iter().map(Offer::text).collect()),
                     };
-                    // The album has its own window with everything that belongs to it.
-                    let editable = f != EXTRA + offers::ALBUM;
                     let typed = editing.as_mut().filter(|e| e.0 == row.data.path && e.1 == f && free);
                     let here = typed.is_some();
                     let (_, cell) = line.col(|ui| match typed {
@@ -445,13 +443,17 @@ fn check_table(ui: &mut Ui, look: Look, editing: &mut Option<(PathBuf, usize, St
                             }
                         }
                         None => {
-                            let hint = if editable { tr("Doppelklick: ändern", "Double click: edit") } else { "" };
+                            let hint = if f == EXTRA + offers::ALBUM {
+                                tr("Doppelklick: ändern oder leeren, etwa bei einer reinen Single. Nur der Albumname ändert sich.", "Double click: edit or empty, such as for a song that was only a single. Only the album name changes.")
+                            } else {
+                                tr("Doppelklick: ändern", "Double click: edit")
+                            };
                             if let Some(n) = value(ui, now, f < EXTRA, &proposed, hint, free) {
                                 *act = Some(Act::Take(i, f, n));
                             }
                         }
                     });
-                    if editable && cell.double_clicked() && free && !here {
+                    if cell.double_clicked() && free && !here {
                         *act = Some(Act::Edit(i, f));
                     }
                 }
@@ -550,14 +552,15 @@ pub mod tests {
         a.page = crate::app::Page::Restructure;
         a.open_check(&[0, 1]);
         let mut time = 1.0;
-        let mut edit = |a: &mut App, old: &str, last: Key| {
+        let mut enter = |a: &mut App, old: &str, typed: Vec<Event>, last: Key| {
             let pos = (0..4).filter_map(|_| frame(&ctx, a, &mut time, Vec::new(), old)).last().expect("the value is shown");
             let click = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
-            for events in [vec![Event::PointerMoved(pos)], vec![click(true)], vec![click(false)], vec![click(true)], vec![click(false)], vec![], vec![Event::Text(" neu".into())], vec![key(last)], vec![], vec![]] {
+            for events in [vec![Event::PointerMoved(pos)], vec![click(true)], vec![click(false)], vec![click(true)], vec![click(false)], vec![], typed, vec![key(last)], vec![], vec![]] {
                 frame(&ctx, a, &mut time, events, "");
             }
             assert!(matches!(&a.dialog, Some(Dialog::Check(v)) if v.editing.is_none()));
         };
+        let mut edit = |a: &mut App, old: &str, last: Key| enter(a, old, vec![Event::Text(" neu".into())], last);
         edit(&mut a, "Altes Lied", Key::Escape);
         assert_eq!(a.rows[1].values[fields::TITLE], "Altes Lied");
         edit(&mut a, "Altes Lied", Key::Enter);
@@ -565,6 +568,42 @@ pub mod tests {
         a.rows[1].values[fields::FILM] = "Alter Film".into();
         edit(&mut a, "Alter Film", Key::Enter);
         assert_eq!(a.rows[1].values[fields::FILM], "Alter Film neu");
+        a.rows[1].values[fields::ALBUM] = "Altes Album".into();
+        edit(&mut a, "Altes Album", Key::Escape);
+        assert_eq!(a.rows[1].values[fields::ALBUM], "Altes Album");
+        edit(&mut a, "Altes Album", Key::Enter);
+        assert_eq!(a.rows[1].values[fields::ALBUM], "Altes Album neu");
+        // Emptied, the way a person does it.
+        let all = Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        enter(&mut a, "Altes Album neu", vec![all, key(Key::Delete)], Key::Enter);
+        assert_eq!(a.rows[1].values[fields::ALBUM], "");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_single_needs_no_album() {
+        let (dir, files) = crate::tags::tests::samples("single");
+        let (ctx, mut a) = crate::app::tests::app_in(&dir);
+        let album = EXTRA + offers::ALBUM;
+        let mut others = Vec::new();
+        for text in ["Sampler", ""] {
+            for r in &mut a.rows {
+                r.values[fields::TRACK] = "3".into();
+                assert!(r.type_value(album, text));
+            }
+            a.save(&ctx, crate::app::What::Both);
+            crate::app::tests::wait(&mut a);
+            assert_eq!(a.log, Vec::<String>::new());
+            for f in &files {
+                let d = crate::tags::read(f).unwrap();
+                assert_eq!(d.values[fields::ALBUM], text, "{}", f.display());
+                // Nothing else goes with it.
+                let rest: Vec<String> = d.values.iter().enumerate().filter(|(i, _)| *i != fields::ALBUM).map(|(_, v)| v.clone()).collect();
+                others.push(rest);
+            }
+        }
+        let (before, after) = others.split_at(files.len());
+        assert_eq!(before, after);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

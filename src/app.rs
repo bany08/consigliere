@@ -85,6 +85,17 @@ impl Row {
         Row { values: data.values.clone(), user: data.user.clone(), pics: None, name: None, skip: false, counter: String::new(), result: None, picked: Vec::new(), check: None, extras: Default::default(), data }
     }
 
+    /// Pictures the song has or will have once it is saved.
+    pub fn picture_count(&self) -> usize {
+        let n = self.data.pictures;
+        match &self.pics {
+            None => n,
+            Some(PicChange::Replace(p)) => p.len(),
+            Some(PicChange::Swap(_)) => n.max(1),
+            Some(PicChange::Append(_)) => n + 1,
+        }
+    }
+
     pub fn tags_changed(&self) -> bool {
         self.pics.is_some() || !self.picked.is_empty() || self.values != self.data.values || self.user != self.data.user
     }
@@ -440,6 +451,8 @@ pub enum ClipColumn {
     Total,
     Year,
     Field(usize),
+    Picture,
+    Facts,
     Source,
     Target,
 }
@@ -676,8 +689,13 @@ pub struct App {
     pub sort: Option<(usize, bool)>,
     /// The same for the list of excerpts, which has columns of its own.
     pub clip_sort: Option<(ClipColumn, bool)>,
+    /// Cover of the song the pointer rests on in that list, `None` if it cannot be read.
+    pub clip_cover: Option<(PathBuf, Option<egui::TextureHandle>)>,
     /// The file mask the list was read with.
     pub mask_used: String,
+    /// File type and filter rows the list was read with.
+    pub type_used: usize,
+    pub filter_used: Vec<Rule>,
     pub job: Option<Job>,
     pub net: Option<Job>,
     /// What the check of the songs has done so far, line by line.
@@ -756,7 +774,10 @@ impl App {
             row_mode: true,
             sort: None,
             clip_sort: None,
+            clip_cover: None,
             mask_used: String::new(),
+            type_used: 0,
+            filter_used: Vec::new(),
             job: None,
             net: None,
             trail: Vec::new(),
@@ -969,7 +990,14 @@ impl App {
         let (deep, kind, mask) = (self.s.sub_folders, self.s.file_type, self.s.mask.clone());
         self.set_rows(Vec::new());
         self.mask_used.clone_from(&mask);
+        self.type_used = kind;
+        self.filter_used = self.filter_now();
         self.scan_paths(ctx, move || collect(&folder, deep, kind, &mask), true);
+    }
+
+    /// The filter rows that count at the moment.
+    pub fn filter_now(&self) -> Vec<Rule> {
+        if self.s.filter_on { crate::filter::in_use(&self.s.filters) } else { Vec::new() }
     }
 
     pub fn scan_list(&mut self, ctx: &egui::Context, list: Vec<PathBuf>) {
@@ -1306,10 +1334,8 @@ impl App {
                 None => String::new(),
             },
             Column::Field(i) => row.values[*i].clone(),
-            Column::Pictures => match (&row.pics, d.pictures) {
-                (Some(PicChange::Replace(p)), _) => format!("{}*", p.len()),
-                (Some(PicChange::Swap(_)), n) => format!("{}*", n.max(1)),
-                (Some(PicChange::Append(_)), n) => format!("{}*", n + 1),
+            Column::Pictures => match (&row.pics, row.picture_count()) {
+                (Some(_), n) => format!("{n}*"),
                 (None, 0) => String::new(),
                 (None, n) => n.to_string(),
             },
@@ -1355,6 +1381,9 @@ impl App {
                 ClipColumn::Total => r.data.audio.ms.to_string(),
                 ClipColumn::Year => r.year().to_string(),
                 ClipColumn::Field(f) => r.values[f].clone(),
+                // The first click brings those to the top that have none.
+                ClipColumn::Picture => r.picture_count().to_string(),
+                ClipColumn::Facts => quiz::facts(&r.user).len().to_string(),
                 ClipColumn::Source => r.data.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
                 ClipColumn::Target => match mark.and_then(|m| m.result.as_ref()) {
                     Some(Ok(p)) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -2146,7 +2175,7 @@ impl App {
                             return Err(format!("{t} „{}“. {what}", names[other]));
                         }
                         let v = &x.values;
-                        let mut row = quiz::song_row("", &v[fields::ARTIST], &v[fields::TITLE], &x.year, &v[fields::GENRE], &x.path)?;
+                        let mut row = quiz::song_row("", &v[fields::ARTIST], &v[fields::TITLE], &x.year, &v[fields::GENRE], &v[fields::FILM], &x.path)?;
                         if let Some(old) = id.as_ref().and_then(|id| listed.get(id)).filter(|old| quiz::is_other_song(old, &row)) {
                             let t = tr("Die Kennung gehört in songs.csv schon zu einem anderen Lied:", "In songs.csv the mark already belongs to another song:");
                             return Err(format!("{t} {} – {} ({})", old[1], old[2], old[5]));
@@ -2477,6 +2506,16 @@ impl App {
         Some(t)
     }
 
+    /// The cover the export would take: the front, or else the first picture.
+    pub fn load_clip_cover(&mut self, ctx: &egui::Context, row: usize) {
+        let r = &self.rows[row];
+        let path = r.data.path.clone();
+        let pics = r.pics.as_ref().map_or_else(|| tags::read_pictures(&path), |p| p.pictures(&path)).unwrap_or_default();
+        self.textures.remove("clip");
+        let data = pics.iter().find(|p| p.kind == cover::FRONT).or(pics.first()).map(|p| &p.data);
+        self.clip_cover = Some((path, data.and_then(|d| self.texture(ctx, "clip", d))));
+    }
+
     pub fn load_quick(&mut self, path: &Path) {
         if self.quick.as_ref().is_none_or(|(p, _)| p != path) {
             self.quick = Some((path.to_path_buf(), tags::read_pictures(path).unwrap_or_default()));
@@ -2573,7 +2612,7 @@ pub mod tests {
         (ctx, a)
     }
 
-    fn wait(a: &mut App) {
+    pub fn wait(a: &mut App) {
         while a.busy() {
             a.receive();
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -2770,7 +2809,7 @@ pub mod tests {
         assert_eq!(result(&a), third);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 4);
         let table = |n: &str| std::fs::read_to_string(folder.join(n)).unwrap();
-        assert_eq!(table(quiz::SONGS), format!("id;interpret;titel;jahr;kategorien;quelle\r\n\"{id}\";\"Ä\";\"Anders\";\"1987\";\"Pop\";\"lang.flac\"\r\n"));
+        assert_eq!(table(quiz::SONGS), format!("id;interpret;titel;jahr;kategorien;quelle;film\r\n\"{id}\";\"Ä\";\"Anders\";\"1987\";\"Pop\";\"lang.flac\";\"Probe\"\r\n"));
         assert_eq!(table(quiz::FACTS), format!("id;info;quelle\r\n\"{id}\";\"Sagt \"\"ja\"\"; oder\";\"https://x.de\"\r\n"));
 
         // Both times are kept, for the same excerpt at the next export and under another name.

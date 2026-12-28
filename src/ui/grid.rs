@@ -60,11 +60,12 @@ enum Act {
 impl App {
     pub(super) fn grid(&mut self, ui: &mut Ui) {
         if self.rows.is_empty() {
+            let nothing = self.nothing_fits();
             ui.centered_and_justified(|ui| {
                 let text = if self.busy() {
                     tr("Dateien werden gelesen …", "Reading files …")
-                } else if self.mask_hides() {
-                    super::left::nothing_fits()
+                } else if let Some(why) = &nothing {
+                    why
                 } else if !self.s.sub_folders {
                     tr(
                         "Direkt in diesem Ordner sind keine Musikdateien.\nLinks unten schließt „Unterordner“ auch die Ordner darunter ein.",

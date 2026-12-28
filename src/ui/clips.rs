@@ -196,7 +196,7 @@ impl App {
                 for t in [
                     tr("• Je Lied eine MP3 ohne Tags. Ihr Name ist eine Kennung, die nichts verrät.", "• An MP3 without tags for every song. Its name is a mark that gives nothing away."),
                     tr("• Das Titelbild unter demselben Namen als JPG, höchstens 600 Punkte groß, falls die Datei eines hat.", "• The cover under the same name as JPG, up to 600 pixels, if the file has one."),
-                    tr("• „songs.csv“ mit Kennung, Interpret, Titel, Jahr, Kategorien (aus dem Genre) und Name der Musikdatei, „infos.csv“ mit den eigenen Infos (🔎).", "• \"songs.csv\" with mark, artist, title, year, categories (from the genre) and name of the music file, \"infos.csv\" with your own facts (🔎)."),
+                    tr("• „songs.csv“ mit Kennung, Interpret, Titel, Jahr, Kategorien (aus dem Genre), Name der Musikdatei und Film/Serie, „infos.csv“ mit den eigenen Infos (🔎).", "• \"songs.csv\" with mark, artist, title, year, categories (from the genre), name of the music file and film/series, \"infos.csv\" with your own facts (🔎)."),
                     tr("Beim ersten Mal wird die Kennung in der Musikdatei gespeichert und bleibt dann. Noch einmal erstellt, ersetzt ein Lied seinen alten Ausschnitt und seine Zeilen.", "The first time, the mark is saved in the music file and stays. Made again, a song replaces its old excerpt and its lines."),
                 ] {
                     ui.add(egui::Label::new(RichText::new(t).weak()).wrap());
@@ -231,11 +231,12 @@ impl App {
 
     fn clip_list(&mut self, ui: &mut Ui) {
         if self.rows.is_empty() {
+            let nothing = self.nothing_fits();
             ui.centered_and_justified(|ui| {
                 let t = if self.busy() {
                     tr("Dateien werden gelesen …", "Reading files …")
-                } else if self.mask_hides() {
-                    super::left::nothing_fits()
+                } else if let Some(why) = &nothing {
+                    why
                 } else {
                     tr(
                         "Links einen Ordner mit Musik anklicken.\nLinks unten schließt „Unterordner“ auch die Ordner darunter ein.",
@@ -249,6 +250,9 @@ impl App {
         let can_play = convert::installed("ffplay");
         let mut play = None;
         let mut look = None;
+        // The song whose cover is wanted, and the one whose pictures are to be edited.
+        let (mut hovered, mut pictures) = (None, None);
+        let (cover, editing) = (self.clip_cover.clone(), self.editor.is_some());
         let (sorted, mut sort) = (self.clip_sort, None);
         let busy = self.busy();
         let (default, seconds, online) = (self.s.clips.start, self.s.clips.seconds, self.s.clips.online);
@@ -268,7 +272,7 @@ impl App {
                 .column(Width::exact(28.0))
                 .column(Width::exact(30.0))
                 .column(Width::exact(32.0));
-            for w in [50.0, 46.0, 50.0, 113.0, 92.0, 46.0, 68.0, 56.0, 88.0, 136.0] {
+            for w in [48.0, 44.0, 46.0, 106.0, 84.0, 40.0, 62.0, 50.0, 38.0, 40.0, 62.0, 116.0] {
                 t = t.column(Width::initial(w).at_least(34.0).resizable(true).clip(true));
             }
             t.header(21.0, |mut h| {
@@ -285,6 +289,8 @@ impl App {
                     (tr("Jahr", "Year"), Some(Year)),
                     (tr("Film/Serie", "Film/series"), Some(Field(fields::FILM))),
                     ("Genre", Some(Field(fields::GENRE))),
+                    (tr("Bild", "Cover"), Some(Picture)),
+                    ("Infos", Some(Facts)),
                     (tr("Quelle", "Source"), Some(Source)),
                     (tr("Ziel", "Target"), Some(Target)),
                 ] {
@@ -365,6 +371,55 @@ impl App {
                             }
                         });
                     }
+                    let count = |ui: &mut Ui, text: String, there: bool, changed: bool| {
+                        fill(ui, back);
+                        ui.add_space(8.0);
+                        let color = if changed { colors::changed() } else if there { colors::text() } else { colors::faint() };
+                        ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).selectable(false).sense(Sense::hover()));
+                    };
+                    let n = row.picture_count();
+                    let text = match n {
+                        0 => "–".to_string(),
+                        1 => "✔".into(),
+                        n => format!("✔ {n}"),
+                    };
+                    let (_, cell) = line.col(|ui| count(ui, text, n > 0, row.pics.is_some()));
+                    let cell = cell.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_ui(|ui| {
+                        if n > 0 {
+                            hovered = Some(i);
+                            match cover.as_ref().filter(|c| c.0 == row.data.path) {
+                                Some((_, Some(t))) => {
+                                    ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(220.0, 220.0)));
+                                }
+                                Some((_, None)) => {
+                                    ui.label(tr("Bild nicht lesbar", "Picture not readable"));
+                                }
+                                None => ui.ctx().request_repaint(),
+                            }
+                        } else {
+                            ui.label(tr("Kein Titelbild", "No cover"));
+                        }
+                        ui.label(tr("Klick: Bilder ansehen, einfügen oder ändern", "Click: see, add or change pictures"));
+                    });
+                    if cell.clicked() && !editing {
+                        pictures = Some(i);
+                    }
+                    let facts = quiz::facts(&row.user);
+                    let text = if facts.is_empty() { "–".to_string() } else { facts.len().to_string() };
+                    let (_, cell) = line.col(|ui| count(ui, text, !facts.is_empty(), facts != quiz::facts(&row.data.user)));
+                    let cell = cell.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_ui(|ui| {
+                        ui.set_max_width(360.0);
+                        if facts.is_empty() {
+                            ui.label(tr("Noch keine Info", "No facts yet"));
+                        }
+                        for f in &facts {
+                            ui.add(egui::Label::new(format!("• {}", f.text)).wrap());
+                        }
+                        ui.label(tr("Klick: Infos ansehen, ergänzen oder ändern", "Click: see, add or change facts"));
+                    });
+                    if cell.clicked() {
+                        look = Some(i);
+                    }
                     let file = |p: &std::path::Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     let result = match &mark.result {
                         Some(Ok(p)) => (format!("✔ {}", file(p)), colors::good()),
@@ -394,12 +449,20 @@ impl App {
                 });
             });
         });
+        match hovered {
+            None => self.clip_cover = None,
+            Some(i) if self.clip_cover.as_ref().is_none_or(|c| c.0 != self.rows[i].data.path) => self.load_clip_cover(&ui.ctx().clone(), i),
+            Some(_) => {}
+        }
         if let Some(c) = sort {
             self.sort_clips_by(c);
             return;
         }
         if let Some(i) = play {
             self.play_clip(i);
+        }
+        if let Some(i) = pictures {
+            self.open_editor(i, 4);
         }
         if let Some(i) = look {
             self.look_up(&ui.ctx().clone(), i);
@@ -410,7 +473,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::Page;
+    use crate::app::{Page, PicChange};
     use crate::ui::check::tests::frame;
     use egui::{Event, PointerButton};
 
@@ -447,10 +510,55 @@ mod tests {
         a.clips.entry(last.clone()).or_default().on = true;
         a.sort_clips_by(ClipColumn::On);
         assert_eq!((&a.rows[0].data.path, a.clip_on(&a.rows[0]), a.clip_on(&a.rows[1])), (&last, true, false));
-        for c in [ClipColumn::Start, ClipColumn::Length, ClipColumn::Total, ClipColumn::Source, ClipColumn::Target] {
+        for c in [ClipColumn::Start, ClipColumn::Length, ClipColumn::Total, ClipColumn::Picture, ClipColumn::Facts, ClipColumn::Source, ClipColumn::Target] {
             a.sort_clips_by(c);
             assert_eq!((a.rows.len(), a.sort), (n, None));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn covers_and_facts_are_shown_and_opened() {
+        let (dir, _) = crate::tags::tests::samples("pictured");
+        let (ctx, mut a) = crate::app::tests::app_in(&dir);
+        (a.page, a.s.sub_folders) = (Page::Clips, true);
+        a.rows.truncate(2);
+        for r in &mut a.rows {
+            r.pics = Some(PicChange::Replace(Vec::new()));
+            quiz::set_facts(&mut r.user, &[]);
+        }
+        let green = crate::cover::prepare(crate::cover::tests::png(40, 40), 100).unwrap();
+        a.rows[0].pics = Some(PicChange::Replace(vec![green.clone(), green]));
+        let fact = |t: &str| quiz::Fact { text: t.into(), source: String::new() };
+        quiz::set_facts(&mut a.rows[0].user, &[fact("Erste"), fact("Zweite"), fact("Dritte")]);
+        let first = a.rows[0].data.path.clone();
+        let mut time = 1.0;
+        let mut at = |a: &mut App, text: &str| (0..4).filter_map(|_| frame(&ctx, a, &mut time, Vec::new(), text)).last().unwrap_or_else(|| panic!("{text} is not shown"));
+        let (picture, facts) = (at(&mut a, "✔ 2"), at(&mut a, "3"));
+        let mut time = 10.0;
+        // The cover and the facts appear when the pointer rests on them.
+        frame(&ctx, &mut a, &mut time, vec![Event::PointerMoved(picture)], "");
+        assert!((0..40).any(|_| frame(&ctx, &mut a, &mut time, Vec::new(), "Klick: Bilder ansehen, einfügen oder ändern").is_some()));
+        frame(&ctx, &mut a, &mut time, Vec::new(), "");
+        assert!(matches!(&a.clip_cover, Some((p, Some(_))) if *p == first));
+        frame(&ctx, &mut a, &mut time, vec![Event::PointerMoved(facts)], "");
+        assert!((0..40).any(|_| frame(&ctx, &mut a, &mut time, Vec::new(), "• Zweite").is_some()));
+        assert!(a.clip_cover.is_none());
+        // A click opens what belongs to it.
+        let mut click = |a: &mut App, pos| {
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            for events in [vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)]] {
+                frame(&ctx, a, &mut time, events, "");
+            }
+        };
+        click(&mut a, picture);
+        assert!(a.editor.take().is_some_and(|e| (e.row, e.tab, e.pics.len()) == (0, 4, 2)));
+        // Those without come first, then the other way round.
+        a.sort_clips_by(ClipColumn::Picture);
+        assert_eq!((a.rows[0].picture_count(), a.rows[1].picture_count()), (0, 2));
+        a.sort_clips_by(ClipColumn::Facts);
+        a.sort_clips_by(ClipColumn::Facts);
+        assert_eq!(quiz::facts(&a.rows[0].user).len(), 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

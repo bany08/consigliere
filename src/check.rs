@@ -138,11 +138,12 @@ impl Row {
         self.result = None;
     }
 
-    /// A value typed by hand; after the year come genre and film. `false` if it is no year.
+    /// A value typed by hand; after the year come genre, film and album. `false` if it is no year.
+    /// The album can be emptied for a song that came out as a single only; the other fields stay.
     pub fn type_value(&mut self, which: usize, text: &str) -> bool {
         let text = text.trim();
         if which > 2 {
-            let f = if which - 3 == GENRE { fields::GENRE } else { fields::FILM };
+            let f = [fields::GENRE, fields::FILM, fields::ALBUM][which - 3];
             if self.values[f] != text {
                 self.values[f] = text.into();
                 self.result = None;

@@ -107,6 +107,25 @@ der Eingabetaste wird sie angewendet, ✖ zeigt wieder alles.
 Der Knopf ★ daneben setzt eine Maske aus Wörtern zusammen, bietet fertige an und merkt sich eigene. Die Maske gilt auch für
 **Ordner umbauen** und **Doppelte finden**.
 
+### Nach dem Inhalt der Tags filtern
+
+Die Auswahl **Alle Musikdateien** links unten beschränkt die Liste auf einen Dateityp. Der **Filter** darunter sieht in die Tags:
+Jede Zeile besteht aus Feld (über den Knopf `%`), Vergleich und Wert. Darunter steht in Worten, was dabei herauskommt.
+**Filter anwenden** oder die Eingabetaste liest den Ordner damit neu ein.
+
+| Ziel | Feld | Vergleich | Wert |
+|---|---|---|---|
+| Lieder ohne Genre | `%G%` | `=` | leer lassen |
+| Titel enthält „love“ | `%T%` | `?` | `*love*` |
+| Lieder der 80er | `%Y%` | `?` | `198*` |
+| Lieder ab 1980 | `%Y%` | `>=` | `1980` |
+| Lieder ohne Bild | `%PT%` | `=` | `0` |
+| Bitrate unter 192 | `%B%` | `<` | `192` |
+
+Dieselben Beispiele zeigt der Knopf **?**. Mehrere Zeilen verknüpft „und“ oder „oder“, dabei gehört „und“ enger zusammen. Bei `=`
+muss alles genau stimmen, bei `?` ist Groß- und Kleinschreibung egal. Unter **★ Vorlagen** gibt es fertige Filter, und eigene
+lassen sich merken. Der Filter gilt auch für **Ordner umbauen**.
+
 ## Ausschnitte für ein Musik-Ratespiel
 
 1. Links den Ordner mit der Musik anklicken und oben **✂ Ausschnitte** wählen.
@@ -117,7 +136,8 @@ Der Knopf ★ daneben setzt eine Maske aus Wörtern zusammen, bietet fertige an 
 5. Rechts Zielordner, Länge und Format wählen, dann **Ausschnitte erstellen**.
 
 Ein Klick auf eine Spaltenüberschrift sortiert die Liste, ein zweiter dreht die Reihenfolge um; über den Häkchen kommen die
-angekreuzten Lieder nach oben. In dieser Reihenfolge werden die Ausschnitte auch nummeriert.
+angekreuzten Lieder nach oben. **Bild** und **Infos** zeigen, ob ein Titelbild und eigene Infos da sind: Draufzeigen zeigt sie,
+ein Klick öffnet sie zum Ändern, und ein Klick auf die Überschrift holt die Lieder ohne nach oben. In dieser Reihenfolge werden die Ausschnitte auch nummeriert.
 
 Bei einzelnen Liedern hilft 🔎 weiter, siehe unten. **Aktualisieren** gibt es auch hier: Es schreibt geänderte Angaben in die
 Musikdateien.
@@ -148,7 +168,7 @@ lassen:
 |---|---|
 | `<id>.mp3` | der Ausschnitt, ohne Tags |
 | `<id>.jpg` | das Titelbild mit höchstens 600 × 600 Bildpunkten, falls die Musikdatei eines hat |
-| `songs.csv` | `id;interpret;titel;jahr;kategorien;quelle` |
+| `songs.csv` | `id;interpret;titel;jahr;kategorien;quelle;film` |
 | `infos.csv` | `id;info;quelle`, eine Zeile je Info |
 
 Beide Tabellen sind UTF-8 ohne BOM, durch Strichpunkte getrennt, alle Werte in doppelten Anführungszeichen.
@@ -162,6 +182,9 @@ Beide Tabellen sind UTF-8 ohne BOM, durch Strichpunkte getrennt, alle Werte in d
   Kategorien bleiben, solange das Feld „Genre“ leer ist. Fallen Infos weg, kommt die alte `infos.csv` in den Papierkorb.
 - **Kategorien** kommen aus dem Feld „Genre“, mehrere durch Komma getrennt. `quelle` ist in `songs.csv` der Name der
   Musikdatei, in `infos.csv` ein Link.
+- **Film oder Serie** steht in der letzten Spalte und kommt aus dem Feld „Film/Serie“; sie ist leer, wenn das Feld leer ist.
+  Eine ältere `songs.csv` ohne diese Spalte wird beim nächsten Export in denselben Ordner ergänzt. Gefüllt wird sie für die
+  Lieder, die dabei angekreuzt sind.
 - **Eigene Infos** werden bei **Zum Lied nachschlagen** eingetippt (höchstens 1000 Zeichen). Mit **Aktualisieren** kommen
   sie auch in die Musikdatei (`QUIZ_INFO_1`, `QUIZ_INFO_1_QUELLE` und so weiter).
 - Lieder ohne Titel, Künstler oder Jahr werden nicht exportiert, sondern gemeldet.
@@ -217,8 +240,8 @@ Was gesucht wird, lässt sich oben ankreuzen:
   länger als eine Minute. **Abbrechen** behält, was schon gefunden ist.
 - Gemeint ist das Jahr der ersten Veröffentlichung. Ein anderes wird als „Originaljahr“ vorgeschlagen, das Jahr des Albums
   bleibt.
-- Ein Doppelklick auf Künstler, Titel, Jahr, Genre oder Film ändert den Wert gleich im Fenster: Eingabe übernimmt, Esc
-  verwirft.
+- Ein Doppelklick auf Künstler, Titel, Jahr, Genre, Film oder Album ändert den Wert gleich im Fenster: Eingabe übernimmt, Esc
+  verwirft. Ist ein Lied nur als Single erschienen, das Album einfach leeren; Jahr und Tracknummer bleiben dabei, wie sie sind.
 - Die Ergebnisse stehen auch in der Spalte „Prüfung“ und gelten, bis der Ordner neu eingelesen wird.
 
 ### Claude mithelfen lassen
