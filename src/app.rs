@@ -96,6 +96,16 @@ impl Row {
         }
     }
 
+    /// Returns whether anything is different now.
+    fn set_values(&mut self, values: Vec<String>) -> bool {
+        let new = self.values != values;
+        if new {
+            self.values = values;
+            self.result = None;
+        }
+        new
+    }
+
     pub fn tags_changed(&self) -> bool {
         self.pics.is_some() || !self.picked.is_empty() || self.values != self.data.values || self.user != self.data.user
     }
@@ -442,6 +452,19 @@ fn albums_in(folder: &Path) -> usize {
 
 // ------------------------------------------------------------ state
 
+/// The steps under "Texte aufräumen", from top to bottom.
+fn tidy(values: &mut [String], s: &Settings) {
+    for task in s.workflow.iter().filter(|t| t.active) {
+        let text_fields = [fields::ARTIST, fields::ALBUM, fields::TITLE, fields::ALBUM_ARTIST, fields::COMPOSER];
+        for &f in if task.fields.is_empty() { &text_fields[..] } else { &task.fields } {
+            let v = task.step.run(&values[f], &s.case).trim().to_string();
+            if !v.is_empty() || !s.keep_if_empty {
+                values[f] = v;
+            }
+        }
+    }
+}
+
 /// Columns of the list of excerpts that can be sorted.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ClipColumn {
@@ -689,6 +712,8 @@ pub struct App {
     pub sort: Option<(usize, bool)>,
     /// The same for the list of excerpts, which has columns of its own.
     pub clip_sort: Option<(ClipColumn, bool)>,
+    /// The song that was checked or unchecked last; a range begins there.
+    clip_anchor: Option<PathBuf>,
     /// Cover of the song the pointer rests on in that list, `None` if it cannot be read.
     pub clip_cover: Option<(PathBuf, Option<egui::TextureHandle>)>,
     /// The file mask the list was read with.
@@ -774,6 +799,7 @@ impl App {
             row_mode: true,
             sort: None,
             clip_sort: None,
+            clip_anchor: None,
             clip_cover: None,
             mask_used: String::new(),
             type_used: 0,
@@ -1044,6 +1070,56 @@ impl App {
 
     // ---------------------------------------------------- template and update
 
+    /// Runs only the steps for tidying texts, over these rows.
+    pub fn tidy_rows(&mut self, rows: &[usize]) {
+        let s = self.s.clone();
+        self.change_rows(rows, |_, values| tidy(values, &s));
+    }
+
+    pub fn case_rows(&mut self, rows: &[usize], field: usize, case: text::Case) {
+        let rules = self.s.case.clone();
+        self.change_rows(rows, |_, values| values[field] = text::change_case(&values[field], case, &rules));
+    }
+
+    /// Copies a value of the list of excerpts to all checked songs, or only to those where it is missing.
+    pub fn fill_clips(&mut self, from: usize, column: ClipColumn, only_empty: bool) {
+        let field = |r: &Row| match column {
+            ClipColumn::Year => Some(r.year_field()),
+            ClipColumn::Field(f) => Some(f),
+            _ => None,
+        };
+        let Some(value) = field(&self.rows[from]).map(|f| self.rows[from].values[f].clone()) else { return };
+        let there = |r: &Row| if column == ClipColumn::Year { !r.year().is_empty() } else { field(r).is_some_and(|f| !r.values[f].trim().is_empty()) };
+        let rows: Vec<usize> = self.checked().into_iter().filter(|&i| !(only_empty && there(&self.rows[i]))).collect();
+        self.change_rows(&rows, |r, values| {
+            if let Some(f) = field(r) {
+                values[f].clone_from(&value);
+            }
+        });
+    }
+
+    /// Changes values on the screen only and says how many songs that concerns.
+    fn change_rows(&mut self, rows: &[usize], change: impl Fn(&Row, &mut Vec<String>)) {
+        self.finish_edit();
+        let mut n = 0;
+        for &i in rows {
+            let mut values = self.rows[i].values.clone();
+            change(&self.rows[i], &mut values);
+            n += usize::from(self.rows[i].set_values(values));
+        }
+        self.status = format!("{n} {}", tr("Lieder geändert, noch nicht gespeichert", "songs changed, not saved yet"));
+    }
+
+    /// Takes the values from the file again. What was found out about the song stays.
+    pub fn revert_rows(&mut self, rows: &[usize]) {
+        for &i in rows {
+            let (skip, check, extras) = (self.rows[i].skip, self.rows[i].check.take(), std::mem::take(&mut self.rows[i].extras));
+            self.rows[i] = Row::new(self.rows[i].data.clone());
+            (self.rows[i].skip, self.rows[i].check, self.rows[i].extras) = (skip, check, extras);
+        }
+        self.number_rows();
+    }
+
     pub fn apply_template(&mut self) {
         self.editing = None;
         self.number_rows();
@@ -1061,21 +1137,9 @@ impl App {
                     values[f] = v;
                 }
             }
-            for task in s.workflow.iter().filter(|t| t.active) {
-                let text_fields = [fields::ARTIST, fields::ALBUM, fields::TITLE, fields::ALBUM_ARTIST, fields::COMPOSER];
-                for &f in if task.fields.is_empty() { &text_fields[..] } else { &task.fields } {
-                    let v = task.step.run(&values[f], &s.case).trim().to_string();
-                    if !v.is_empty() || !s.keep_if_empty {
-                        values[f] = v;
-                    }
-                }
-            }
+            tidy(&mut values, &s);
             let row = &mut self.rows[i];
-            if row.values != values {
-                row.values = values;
-                row.result = None;
-                changed += 1;
-            }
+            changed += usize::from(row.set_values(values));
             if let (true, Some(p)) = (self.template_pic_on, &self.template_pic) {
                 row.pics = Some(if self.template_pic_append { PicChange::Append(p.clone()) } else { PicChange::Swap(p.clone()) });
                 row.result = None;
@@ -2067,6 +2131,11 @@ impl App {
         self.clips.get(&row.data.path).is_some_and(|m| m.on)
     }
 
+    /// The songs checked for excerpts.
+    pub fn checked(&self) -> Vec<usize> {
+        (0..self.rows.len()).filter(|&i| self.clip_on(&self.rows[i])).collect()
+    }
+
     /// Checked songs with a start or length of their own.
     pub fn own_times(&self) -> usize {
         self.rows.iter().filter_map(|r| self.clips.get(&r.data.path)).filter(|m| m.on && m.has_times()).count()
@@ -2082,7 +2151,20 @@ impl App {
         self.clips_changed = true;
     }
 
+    /// Checks or unchecks a song. With `range`, all songs from the last one to this one get the state of the last one.
+    pub fn mark_clip(&mut self, row: usize, range: bool) {
+        let path = self.rows[row].data.path.clone();
+        let from = self.clip_anchor.as_ref().filter(|_| range).and_then(|p| self.rows.iter().position(|r| r.data.path == *p));
+        let on = self.clip_on(&self.rows[from.unwrap_or(row)]) != from.is_none();
+        let from = from.unwrap_or(row);
+        for r in &self.rows[from.min(row)..=from.max(row)] {
+            self.clips.entry(r.data.path.clone()).or_default().on = on;
+        }
+        self.clip_anchor = Some(path);
+    }
+
     pub fn mark_clips(&mut self, on: bool) {
+        self.clip_anchor = None;
         for r in &self.rows {
             self.clips.entry(r.data.path.clone()).or_default().on = on;
         }

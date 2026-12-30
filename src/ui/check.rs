@@ -30,12 +30,19 @@ enum Act {
     Edit(usize, usize),
     /// The typing is over; `false` drops the text.
     Typed(usize, bool),
+    /// Empties the album.
+    NoAlbum(usize),
     LookUp(usize),
     Browse(String),
 }
 
-/// The present value and below it the proposals. Returns the one that was clicked.
-fn value(ui: &mut Ui, now: &str, needed: bool, proposals: &[String], hint: &str, free: bool) -> Option<usize> {
+enum Click {
+    Take(usize),
+    Empty,
+}
+
+/// The present value and below it the proposals. `x` adds a button that empties the value.
+fn value(ui: &mut Ui, now: &str, needed: bool, proposals: &[String], hint: &str, free: bool, x: bool) -> Option<Click> {
     let mut clicked = None;
     ui.vertical(|ui| {
         ui.add_space(2.0);
@@ -44,11 +51,30 @@ fn value(ui: &mut Ui, now: &str, needed: bool, proposals: &[String], hint: &str,
             "" => RichText::new("–").color(colors::faint()),
             _ => RichText::new(now),
         };
-        ui.add(egui::Label::new(t).truncate().selectable(false).sense(egui::Sense::hover())).on_hover_text(format!("{now}\n{hint}").trim());
+        let label = egui::Label::new(t).truncate().selectable(false).sense(egui::Sense::hover());
+        let text = format!("{now}\n{hint}");
+        if x && !now.is_empty() {
+            // In line with the values next to it.
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let room = (ui.available_width() - 26.0).max(10.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(room);
+                    ui.add(label).on_hover_text(text.trim());
+                });
+                let hint = tr("Album leeren, etwa bei einer reinen Single. Jahr und Tracknummer bleiben.", "Empty the album, such as for a song that was only a single. Year and track number stay.");
+                if ui.add_enabled(free, egui::Button::new("✖").small()).on_hover_text(hint).clicked() {
+                    clicked = Some(Click::Empty);
+                }
+            });
+        } else {
+            ui.add(label).on_hover_text(text.trim());
+        }
         for (n, p) in proposals.iter().take(MOST).enumerate() {
             let button = egui::Button::new(RichText::new(format!("→ {p}")).strong()).small().truncate();
             if ui.add_enabled(free, button).on_hover_text(format!("{}: {p}", tr("Übernehmen", "Take over"))).clicked() {
-                clicked = Some(n);
+                clicked = Some(Click::Take(n));
             }
         }
     });
@@ -202,7 +228,7 @@ impl App {
         let facts = |r: &Row| self.share.facts(&r.data.path).len();
         let look = Look { rows: &self.rows, list: &list, free, facts: &facts, covers: &covers, loading: self.loading_covers() };
         egui::ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| {
-            ui.set_min_width(1090.0);
+            ui.set_min_width(1175.0);
             check_table(ui, look, &mut v.editing, &mut act);
         });
         match act {
@@ -222,6 +248,10 @@ impl App {
                         self.status = tr("Das Jahr braucht vier Ziffern.", "The year needs four digits.").into();
                     }
                 }
+            }
+            Some(Act::NoAlbum(i)) => {
+                self.rows[i].type_value(EXTRA + offers::ALBUM, "");
+                self.decided(i);
             }
             Some(Act::Keep(i)) => {
                 self.rows[i].declare_right();
@@ -318,8 +348,8 @@ pub fn connect(ui: &mut Ui) -> bool {
         let t = tr("Oder in der Claude-App unter Einstellungen → Entwickler → Konfiguration bearbeiten eintragen und die App neu starten:", "Or enter this in the Claude app under Settings → Developer → Edit config, and restart the app:");
         part(ui, tr("1b. Claude-App", "1b. Claude app"), t, &format!("{json:#}"));
         let ask = tr(
-            "Sieh dir die Lieder an, die ich in Consigliere freigegeben habe. Prüfe Künstler, Titel und Jahr der unklaren. Schlage Kategorien, Film oder Serie, das Originalalbum und Titelbilder vor, wo sie fehlen oder von einem Sampler stammen, und zu jedem Lied ein bis zwei interessante Infos.",
-            "Look at the songs I have handed over in Consigliere. Check artist, title and year of the unclear ones. Propose categories, film or series, the original album and covers where they are missing or come from a sampler, and one or two interesting facts for every song.",
+            "Sieh dir die Lieder an, die ich in Consigliere freigegeben habe. Prüfe Künstler, Titel und Jahr der unklaren. Schlage Kategorien, Film oder Serie, das Originalalbum und Titelbilder vor, wo sie fehlen oder von einem Sampler stammen. Erschien ein Lied nur als Single, schlage vor, das Album zu leeren. Ergänze zu jedem Lied ein bis zwei interessante Infos.",
+            "Look at the songs I have handed over in Consigliere. Check artist, title and year of the unclear ones. Propose categories, film or series, the original album and covers where they are missing or come from a sampler. If a song came out as a single only, propose to empty the album. Add one or two interesting facts for every song.",
         );
         part(ui, tr("2. Claude bitten", "2. Ask Claude"), tr("Lieder freigeben, dann zum Beispiel:", "Hand over songs, then for example:"), ask);
     });
@@ -406,7 +436,7 @@ fn check_table(ui: &mut Ui, look: Look, editing: &mut Option<(PathBuf, usize, St
         .column(Width::exact(62.0))
         .column(wide(100.0, 70.0))
         .column(wide(124.0, 80.0))
-        .column(wide(130.0, 80.0))
+        .column(wide(200.0, 80.0))
         .column(Width::exact(52.0))
         .column(Width::remainder().at_least(100.0).clip(true))
         .column(Width::exact(136.0))
@@ -448,8 +478,10 @@ fn check_table(ui: &mut Ui, look: Look, editing: &mut Option<(PathBuf, usize, St
                             } else {
                                 tr("Doppelklick: ändern", "Double click: edit")
                             };
-                            if let Some(n) = value(ui, now, f < EXTRA, &proposed, hint, free) {
-                                *act = Some(Act::Take(i, f, n));
+                            match value(ui, now, f < EXTRA, &proposed, hint, free, f == EXTRA + offers::ALBUM) {
+                                Some(Click::Take(n)) => *act = Some(Act::Take(i, f, n)),
+                                Some(Click::Empty) => *act = Some(Act::NoAlbum(i)),
+                                None => {}
                             }
                         }
                     });
@@ -577,6 +609,27 @@ pub mod tests {
         let all = Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
         enter(&mut a, "Altes Album neu", vec![all, key(Key::Delete)], Key::Enter);
         assert_eq!(a.rows[1].values[fields::ALBUM], "");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_x_empties_the_album() {
+        let (dir, _) = crate::tags::tests::samples("emptied");
+        let (ctx, mut a) = crate::app::tests::app_in(&dir);
+        a.page = crate::app::Page::Restructure;
+        a.rows[0].values[fields::ALBUM].clear();
+        a.rows[1].values[fields::ALBUM] = "Sampler mit einem wirklich sehr langen Namen, Folge 12".into();
+        let mut want = a.rows[1].values.clone();
+        want[fields::ALBUM].clear();
+        a.open_check(&[0, 1]);
+        let mut time = 1.0;
+        // The window itself has a drawn cross, so the only one with this text is the album's.
+        let pos = (0..4).filter_map(|_| frame(&ctx, &mut a, &mut time, Vec::new(), "✖")).last().expect("the button is shown");
+        let click = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        for events in [vec![Event::PointerMoved(pos)], vec![click(true)], vec![click(false)], vec![]] {
+            frame(&ctx, &mut a, &mut time, events, "");
+        }
+        assert_eq!(a.rows[1].values, want);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -35,6 +35,8 @@ pub struct Original {
 pub enum Offer {
     Text(String),
     Album(Original),
+    /// The song came out as a single only; the album is to be emptied.
+    NoAlbum,
     /// Only the link is known at first. The picture is loaded when the person asks for it.
     Cover { link: String, picture: Option<Result<Pic, String>> },
 }
@@ -44,6 +46,7 @@ impl Offer {
         match self {
             Offer::Text(t) => t.clone(),
             Offer::Album(o) => format!("{} ({})", o.title, o.year),
+            Offer::NoAlbum => tr("Album leeren (nur Single)", "Empty album (single only)").into(),
             Offer::Cover { link, .. } => link.clone(),
         }
     }
@@ -95,6 +98,7 @@ impl Row {
         let there = |o: &Offer| match o {
             Offer::Text(t) => now == t,
             Offer::Album(o) => now == o.title,
+            Offer::NoAlbum => now.trim().is_empty(),
             Offer::Cover { .. } => false,
         };
         self.extra(which).filter(|e| now == e.before && !e.offers.iter().any(there)).map_or(&[], |e| &e.offers)
@@ -156,6 +160,8 @@ impl Row {
         match offer {
             Offer::Text(t) => self.values[if which == GENRE { fields::GENRE } else { fields::FILM }] = t,
             Offer::Album(o) => self.take_original(&o),
+            // Year and track stay, as they do when it is emptied by hand.
+            Offer::NoAlbum => self.values[fields::ALBUM].clear(),
             Offer::Cover { picture: Some(Ok(p)), .. } => {
                 self.pics = Some(PicChange::Swap(p));
                 self.extras[COVER] = None;
@@ -311,6 +317,26 @@ mod tests {
             assert_eq!([&r.values[fields::ALBUM], &r.values[fields::TRACK]], ["Platte", ""]);
             assert!(!r.has_offers());
         }
+    }
+
+    #[test]
+    fn a_single_loses_only_its_album() {
+        let mut r = row(&[(fields::ALBUM_ARTIST, "Verschiedene"), (fields::DISC, "2")]);
+        offer(&mut r, ALBUM, Offer::Album(Original { title: "Platte".into(), year: "1983".into(), track: None }));
+        offer(&mut r, ALBUM, Offer::NoAlbum);
+        assert_eq!(r.offers(ALBUM).iter().map(Offer::text).collect::<Vec<_>>(), ["Album leeren (nur Single)", "Platte (1983)"]);
+        let mut want = r.values.clone();
+        want[fields::ALBUM].clear();
+        r.take_offer(ALBUM, 0);
+        assert_eq!((&r.values, r.has_offers()), (&want, false));
+        // Nothing to empty, nothing to propose.
+        offer(&mut r, ALBUM, Offer::NoAlbum);
+        assert!(!r.has_offers());
+        // Dropped, the sampler stays.
+        let mut r = row(&[]);
+        offer(&mut r, ALBUM, Offer::NoAlbum);
+        r.declare_right();
+        assert_eq!((r.has_offers(), r.values[fields::ALBUM].as_str()), (false, "Hits"));
     }
 
     #[test]

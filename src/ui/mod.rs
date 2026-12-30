@@ -268,9 +268,7 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.add_enabled_ui(!self.busy(), |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button(tr("🔍 Einlesen", "🔍 Scan")).on_hover_text("F7").clicked() {
-                    self.guarded(&ctx, Confirmed::Scan);
-                }
+                self.scan_button(ui);
                 ui.menu_button("♫ Playlists", |ui| {
                     if ui.button(tr("Öffnen …", "Open …")).clicked() {
                         self.choose_playlist(&ctx);
@@ -305,10 +303,7 @@ impl App {
                     self.apply_template();
                 }
                 self.update_button(ui);
-                let hint = tr("Die letzte Änderung an den Dateien zurücknehmen (Strg+Z)", "Take back the latest change to the files (Ctrl+Z)");
-                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new(tr("⟲ Rückgängig", "⟲ Undo"))).on_hover_text(hint).clicked() {
-                    self.undo_last(&ctx);
-                }
+                self.undo_button(ui);
                 ui.separator();
                 self.tools_menu(ui, &ctx);
                 if ui.button("🌐 Online").on_hover_text(tr("Albumdaten bei MusicBrainz suchen", "Search album data at MusicBrainz")).clicked() {
@@ -316,6 +311,19 @@ impl App {
                 }
             });
         });
+    }
+
+    fn scan_button(&mut self, ui: &mut Ui) {
+        if ui.button(tr("🔍 Einlesen", "🔍 Scan")).on_hover_text(tr("Den Ordner neu einlesen (F7)", "Read the folder again (F7)")).clicked() {
+            self.guarded(&ui.ctx().clone(), Confirmed::Scan);
+        }
+    }
+
+    fn undo_button(&mut self, ui: &mut Ui) {
+        let hint = tr("Die letzte Änderung an den Dateien zurücknehmen (Strg+Z)", "Take back the latest change to the files (Ctrl+Z)");
+        if ui.add_enabled(!self.undo.is_empty(), egui::Button::new(tr("⟲ Rückgängig", "⟲ Undo"))).on_hover_text(hint).clicked() {
+            self.undo_last(&ui.ctx().clone());
+        }
     }
 
     fn update_button(&mut self, ui: &mut Ui) {
@@ -461,6 +469,9 @@ impl App {
         }
         if matches!(self.page, Page::Edit | Page::Clips) && hit(Modifiers::NONE, Key::F8) {
             self.update(ctx, What::Both);
+        }
+        if self.page == Page::Clips && hit(Modifiers::NONE, Key::F7) {
+            self.guarded(ctx, Confirmed::Scan);
         }
         if self.page != Page::Edit {
             return;

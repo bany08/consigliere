@@ -62,6 +62,8 @@ pub struct More {
     pub genre: Option<String>,
     pub film: Option<String>,
     pub album: Option<Original>,
+    /// The song has no album, the present one is to be emptied.
+    pub no_album: bool,
 }
 
 impl More {
@@ -281,7 +283,7 @@ impl Row {
     fn hear_more(&mut self, proposals: &[Option<String>; 3], more: &More, reason: &str, source: &str) {
         let now = self.check_values();
         let better: [String; 2] = std::array::from_fn(|i| proposals[i].clone().unwrap_or_else(|| now[i].clone()));
-        for (which, offer) in [(GENRE, more.genre.clone().map(Offer::Text)), (FILM, more.film.clone().map(Offer::Text)), (ALBUM, more.album.clone().map(Offer::Album))] {
+        for (which, offer) in [(GENRE, more.genre.clone().map(Offer::Text)), (FILM, more.film.clone().map(Offer::Text)), (ALBUM, more.album.clone().map(Offer::Album)), (ALBUM, more.no_album.then_some(Offer::NoAlbum))] {
             if let Some(o) = offer {
                 self.add_offer(which, o, better.clone(), (format!("Claude: {reason}"), source.to_string()));
             }
@@ -331,7 +333,7 @@ impl App {
             Some(Idea::Details {
                 song: 1,
                 proposals: [None, None, Some("1982".into())],
-                more: More { genre: Some("Rock".into()), film: Some("Rocky III".into()), album: Some(Original { title: "Eye of the Tiger".into(), year: "1982".into(), track: Some((1, 9)) }) },
+                more: More { genre: Some("Rock".into()), film: Some("Rocky III".into()), album: Some(Original { title: "Eye of the Tiger".into(), year: "1982".into(), track: Some((1, 9)) }), no_album: false },
                 reason,
                 source: source.clone(),
             }),
@@ -532,7 +534,7 @@ pub mod tests {
             a.listen(&ctx);
         };
         let album = Original { title: "Platte".into(), year: "1983".into(), track: None };
-        idea(More { genre: Some("Rock, Pop".into()), film: Some("Film".into()), album: Some(album) }, &mut a);
+        idea(More { genre: Some("Rock, Pop".into()), film: Some("Film".into()), album: Some(album), no_album: false }, &mut a);
         add_idea(&dir, &a.share.batch, &Idea::Cover { song: 1, image: "https://x/a.jpg".into(), reason: "x".into(), source: String::new() }).unwrap();
         a.share.looked = None;
         a.listen(&ctx);
@@ -562,6 +564,15 @@ pub mod tests {
         a.rows[1].declare_right();
         a.decided(1);
         assert_eq!((a.share.batch.done.len(), a.rows[1].values[crate::fields::FILM].as_str()), (4, "Film"));
+        // A single needs no album; once it is gone, saying so again settles itself.
+        for (open, album) in [(4, "Platte"), (6, "")] {
+            assert_eq!(a.rows[1].values[crate::fields::ALBUM], album);
+            idea(More { no_album: true, ..Default::default() }, &mut a);
+            assert_eq!((a.share.batch.done.len(), a.rows[1].offers(ALBUM).len()), (open, usize::from(!album.is_empty())));
+            a.rows[1].take_offer(ALBUM, 0);
+            a.decided(1);
+        }
+        assert_eq!(a.rows[1].year(), "1982");
         a.stop_sharing();
         assert_eq!((std::fs::read_dir(&dir).unwrap().count(), a.log.len()), (0, 0));
         std::fs::remove_dir_all(dir).unwrap();

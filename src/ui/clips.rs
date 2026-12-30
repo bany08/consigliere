@@ -8,12 +8,13 @@ use egui_extras::{Column as Width, TableBuilder};
 use super::colors;
 use super::grid::{check_mark, fill, header};
 use super::{caption, open_external, pick_folder};
-use crate::app::{App, ClipColumn};
+use crate::app::{App, ClipColumn, Dialog};
 use crate::i18n::tr;
+use crate::text::Case;
 use crate::{clip, convert, fields, quiz, text};
 
 /// Entry for seconds, shown as minutes and seconds. Both "75" and "1:15" can be typed.
-fn time(ui: &mut Ui, seconds: &mut u32, max: u32) -> bool {
+fn time(ui: &mut Ui, seconds: &mut u32, max: u32) -> egui::Response {
     ui.add(
         egui::DragValue::new(seconds)
             .range(0..=max)
@@ -24,7 +25,6 @@ fn time(ui: &mut Ui, seconds: &mut u32, max: u32) -> bool {
                 None => s.trim().parse().ok(),
             }),
     )
-    .changed()
 }
 
 /// General values are pale, those of the song itself are not.
@@ -32,8 +32,77 @@ fn own_color(ui: &mut Ui, own: bool) {
     ui.visuals_mut().override_text_color = Some(if own { colors::text() } else { colors::faint() });
 }
 
+/// What the menu of a song can do.
+enum Act {
+    Open { folder: bool },
+    Tags,
+    LookUp,
+    /// The value goes to all checked songs, or only where it is missing.
+    Fill { column: ClipColumn, only_empty: bool },
+    Case(usize, Case),
+    Revert,
+    Remove,
+}
+
+/// The song a menu belongs to.
+#[derive(Clone, Copy)]
+struct Song {
+    row: usize,
+    on: bool,
+    changed: bool,
+    /// How many songs are checked.
+    checked: usize,
+}
+
+/// Menu for a right click. `value` is the column, its field and its text.
+fn menu(r: &egui::Response, song: Song, value: Option<(ClipColumn, usize, &str)>, act: &mut Option<(usize, Act)>) {
+    r.context_menu(|ui| {
+        let mut item = |ui: &mut Ui, on: bool, text: &str, hint: &str, a: Act| {
+            let r = ui.add_enabled(on, egui::Button::new(text));
+            if (if hint.is_empty() { r } else { r.on_hover_text(hint) }).clicked() {
+                *act = Some((song.row, a));
+                ui.close();
+            }
+        };
+        if let Some((column, field, text)) = value {
+            let all = song.checked;
+            // One title for many songs makes no sense.
+            if field != fields::TITLE {
+                let short: String = text.chars().take(30).collect();
+                let short = if short.len() < text.len() { format!("{short}…") } else { short };
+                let hint = tr("Vorhandene Werte werden ersetzt. In die Dateien kommt es erst mit „Aktualisieren“.", "Replaces present values. Only \"Update\" writes to the files.");
+                if text.trim().is_empty() {
+                    let t = format!("{} ({all})", tr("Dieses Feld bei allen angekreuzten leeren", "Empty this field in all checked songs"));
+                    item(ui, all > 0, &t, hint, Act::Fill { column, only_empty: false });
+                } else {
+                    let t = format!("„{short}“ {} ({all})", tr("bei allen angekreuzten eintragen", "for all checked songs"));
+                    item(ui, all > 0, &t, hint, Act::Fill { column, only_empty: false });
+                    let t = format!("„{short}“ {}", tr("nur eintragen, wo es fehlt", "only where it is missing"));
+                    item(ui, all > 0, &t, tr("Bei den angekreuzten Liedern", "For the checked songs"), Act::Fill { column, only_empty: true });
+                }
+            }
+            if column != ClipColumn::Year {
+                let t = if song.on { format!("{} ({all})", tr("Schreibweise, alle angekreuzten", "Case, all checked")) } else { tr("Schreibweise, dieses Lied", "Case, this song").into() };
+                ui.menu_button(t, |ui| {
+                    for c in Case::ALL {
+                        item(ui, true, c.name(), "", Act::Case(field, c));
+                    }
+                });
+            }
+            ui.separator();
+        }
+        item(ui, true, tr("▶ Ganzes Lied abspielen", "▶ Play the whole song"), "", Act::Open { folder: false });
+        item(ui, true, tr("Ordner zeigen", "Open folder"), "", Act::Open { folder: true });
+        ui.separator();
+        item(ui, true, tr("Alle Tags bearbeiten …", "Full tag edit …"), "", Act::Tags);
+        item(ui, true, tr("Zum Lied nachschlagen …", "Look up the song …"), "", Act::LookUp);
+        item(ui, song.changed, tr("Änderungen an diesem Lied verwerfen", "Discard changes to this song"), "", Act::Revert);
+        item(ui, true, tr("Aus der Liste nehmen", "Remove from list"), tr("Die Datei bleibt, „Einlesen“ zeigt sie wieder.", "The file stays, \"Scan\" shows it again."), Act::Remove);
+    });
+}
+
 /// Text box that fills its cell.
-fn input(ui: &mut Ui, value: &mut String, missing: bool, changed: bool) -> bool {
+fn input(ui: &mut Ui, value: &mut String, missing: bool, changed: bool) -> egui::Response {
     let color = if changed { colors::changed() } else { colors::text() };
     let hint = if missing { tr("fehlt", "missing") } else { "" };
     let edit = egui::TextEdit::singleline(value)
@@ -42,7 +111,7 @@ fn input(ui: &mut Ui, value: &mut String, missing: bool, changed: bool) -> bool 
         .text_color(color)
         .hint_text(hint)
         .background_color(Color32::TRANSPARENT);
-    ui.add_sized(ui.available_size(), edit).changed()
+    ui.add_sized(ui.available_size(), edit)
 }
 
 fn open_folder(ui: &mut Ui, o: &clip::Options, open: &mut bool) {
@@ -55,7 +124,7 @@ impl App {
         egui::Panel::top("clip tools").show(ui, |ui| {
             ui.add_enabled_ui(!self.busy(), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let chosen: Vec<usize> = (0..self.rows.len()).filter(|&i| self.clip_on(&self.rows[i])).collect();
+                    let chosen = self.checked();
                     let there = self.s.clips.folder.is_dir();
                     let ready = !chosen.is_empty() && there && self.clip_missing().is_empty();
                     let hint = if chosen.is_empty() {
@@ -70,6 +139,8 @@ impl App {
                         self.make_clips(&ctx);
                     }
                     self.update_button(ui);
+                    self.undo_button(ui);
+                    self.scan_button(ui);
                     ui.separator();
                     if ui.button(tr("Alle ankreuzen", "Check all")).clicked() {
                         self.mark_clips(true);
@@ -86,10 +157,26 @@ impl App {
                     if ui.add_enabled(!chosen.is_empty(), button).on_hover_text(hint).on_disabled_hover_text(tr("Erst Lieder ankreuzen", "First check some songs")).clicked() {
                         self.open_check(&chosen);
                     }
-                    let hint = tr("Füllt leere Film-Felder aus Alben wie „Name (Original Soundtrack)“", "Fills empty film fields from albums such as \"Name (Original Soundtrack)\"");
-                    if ui.button(tr("Filme am Album erkennen", "Recognise films by album")).on_hover_text(hint).clicked() {
-                        self.films_from_albums();
-                    }
+                    ui.menu_button(tr("🔧 Werkzeuge", "🔧 Tools"), |ui| {
+                        if ui.button(tr("Texte aufräumen …", "Workflow …")).on_hover_text(tr("Ersetzen, Schreibweise, Klammern entfernen, bei allen angekreuzten Liedern", "Replace, case, remove parenthesis, for all checked songs")).clicked() {
+                            self.dialog = Some(Dialog::Workflow);
+                        }
+                        ui.menu_button(format!("{} ({})", tr("Schreibweise der angekreuzten", "Case of the checked songs"), chosen.len()), |ui| {
+                            for f in [fields::TITLE, fields::ARTIST, fields::FILM, fields::GENRE] {
+                                ui.menu_button(fields::FIELDS[f].name(), |ui| {
+                                    for c in Case::ALL {
+                                        if ui.add_enabled(!chosen.is_empty(), egui::Button::new(c.name())).clicked() {
+                                            self.case_rows(&chosen, f, c);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        let hint = tr("Füllt leere Film-Felder aus Alben wie „Name (Original Soundtrack)“", "Fills empty film fields from albums such as \"Name (Original Soundtrack)\"");
+                        if ui.button(tr("Filme am Album erkennen", "Recognise films by album")).on_hover_text(hint).clicked() {
+                            self.films_from_albums();
+                        }
+                    });
                     let gaps = |f: &dyn Fn(&crate::app::Row) -> bool| chosen.iter().filter(|&&i| f(&self.rows[i])).count();
                     for (n, name) in [
                         (gaps(&|r| r.values[fields::TITLE].trim().is_empty()), tr("ohne Titel", "without title")),
@@ -250,6 +337,9 @@ impl App {
         let can_play = convert::installed("ffplay");
         let mut play = None;
         let mut look = None;
+        let mut marked = None;
+        let mut act = None;
+        let checked = self.checked().len();
         // The song whose cover is wanted, and the one whose pictures are to be edited.
         let (mut hovered, mut pictures) = (None, None);
         let (cover, editing) = (self.clip_cover.clone(), self.editor.is_some());
@@ -311,11 +401,14 @@ impl App {
                     let row = &mut rows[i];
                     let mark = clips.get(&row.data.path).cloned().unwrap_or_default();
                     let mut new = mark.clone();
+                    let song = Song { row: i, on: mark.on, changed: row.tags_changed(), checked };
                     let back = if mark.on { colors::tint(0x93b9ce) } else { colors::list() };
                     line.col(|ui| {
                         fill(ui, colors::margin());
+                        let hint = tr("Mit gedrückter Umschalttaste: alle Lieder vom zuletzt angeklickten Häkchen bis hierher", "With Shift: all songs from the box clicked last up to here");
+                        ui.interact(ui.max_rect(), egui::Id::unique(("clip mark", i)), Sense::hover()).on_hover_text(hint);
                         if check_mark(ui, mark.on) {
-                            new.on = !mark.on;
+                            marked = Some((i, ui.input(|i| i.modifiers.shift)));
                         }
                     });
                     line.col(|ui| {
@@ -342,7 +435,9 @@ impl App {
                         let last = clip::window(row.data.audio.ms, u32::MAX, mark.seconds.unwrap_or(seconds)).0 as u32;
                         let mut start = mark.start.unwrap_or(default).min(last);
                         own_color(ui, mark.start.is_some());
-                        if time(ui, &mut start, last) {
+                        let r = time(ui, &mut start, last);
+                        menu(&r, song, None, &mut act);
+                        if r.changed() {
                             new.start = Some(start);
                         }
                     });
@@ -350,15 +445,18 @@ impl App {
                         fill(ui, back);
                         let mut len = mark.seconds.unwrap_or(seconds);
                         own_color(ui, mark.seconds.is_some());
-                        if ui.add(egui::DragValue::new(&mut len).range(5..=600).suffix(" s")).changed() {
+                        let r = ui.add(egui::DragValue::new(&mut len).range(5..=600).suffix(" s"));
+                        menu(&r, song, None, &mut act);
+                        if r.changed() {
                             new.seconds = Some(len);
                         }
                     });
-                    line.col(|ui| {
+                    let (_, cell) = line.col(|ui| {
                         fill(ui, back);
                         ui.add_space(4.0);
-                        ui.label(RichText::new(text::duration(row.data.audio.ms)).size(12.5).color(colors::text()));
+                        ui.add(egui::Label::new(RichText::new(text::duration(row.data.audio.ms)).size(12.5).color(colors::text())).selectable(false));
                     });
+                    menu(&cell, song, None, &mut act);
                     let year = row.year_field();
                     let no_year = row.year().is_empty();
                     for f in [fields::TITLE, fields::ARTIST, year, fields::FILM, fields::GENRE] {
@@ -366,7 +464,10 @@ impl App {
                             let changed = row.values[f] != row.data.values[f];
                             let missing = mark.on && f != fields::FILM && f != fields::GENRE && (row.values[f].trim().is_empty() || f == year && no_year);
                             fill(ui, if missing { colors::tint(0xe0453a) } else { back });
-                            if input(ui, &mut row.values[f], missing, changed) {
+                            let r = input(ui, &mut row.values[f], missing, changed);
+                            let column = if f == year { ClipColumn::Year } else { ClipColumn::Field(f) };
+                            menu(&r, song, Some((column, f, &row.values[f])), &mut act);
+                            if r.changed() {
                                 row.result = None;
                             }
                         });
@@ -401,6 +502,7 @@ impl App {
                         }
                         ui.label(tr("Klick: Bilder ansehen, einfügen oder ändern", "Click: see, add or change pictures"));
                     });
+                    menu(&cell, song, None, &mut act);
                     if cell.clicked() && !editing {
                         pictures = Some(i);
                     }
@@ -417,6 +519,7 @@ impl App {
                         }
                         ui.label(tr("Klick: Infos ansehen, ergänzen oder ändern", "Click: see, add or change facts"));
                     });
+                    menu(&cell, song, None, &mut act);
                     if cell.clicked() {
                         look = Some(i);
                     }
@@ -432,18 +535,19 @@ impl App {
                         None => (String::new(), colors::text()),
                     };
                     for (t, color) in [(file(&row.data.path), colors::text()), result] {
-                        line.col(|ui| {
+                        let (_, cell) = line.col(|ui| {
                             fill(ui, back);
                             ui.add_space(4.0);
-                            let label = ui.add(egui::Label::new(RichText::new(&t).size(12.5).color(color)).truncate().sense(Sense::hover()));
+                            let label = ui.add(egui::Label::new(RichText::new(&t).size(12.5).color(color)).truncate().selectable(false).sense(Sense::hover()));
                             if !t.is_empty() {
                                 label.on_hover_text(&t);
                             }
                         });
+                        menu(&cell, song, None, &mut act);
                     }
                     let timed = new.start != mark.start || new.seconds != mark.seconds;
                     *clips_changed |= timed;
-                    if new.on != mark.on || timed {
+                    if timed {
                         clips.insert(row.data.path.clone(), new);
                     }
                 });
@@ -453,6 +557,13 @@ impl App {
             None => self.clip_cover = None,
             Some(i) if self.clip_cover.as_ref().is_none_or(|c| c.0 != self.rows[i].data.path) => self.load_clip_cover(&ui.ctx().clone(), i),
             Some(_) => {}
+        }
+        if let Some((i, act)) = act {
+            self.clip_act(&ui.ctx().clone(), i, act);
+            return;
+        }
+        if let Some((i, range)) = marked {
+            self.mark_clip(i, range);
         }
         if let Some(c) = sort {
             self.sort_clips_by(c);
@@ -466,6 +577,28 @@ impl App {
         }
         if let Some(i) = look {
             self.look_up(&ui.ctx().clone(), i);
+        }
+    }
+
+    fn clip_act(&mut self, ctx: &egui::Context, i: usize, act: Act) {
+        match act {
+            Act::Open { folder } => {
+                let p = self.rows[i].data.path.clone();
+                let p = if folder { p.parent().map(|p| p.to_path_buf()).unwrap_or(p) } else { p };
+                open_external(self, &p);
+            }
+            Act::Tags => self.open_editor(i, 0),
+            Act::LookUp => self.look_up(ctx, i),
+            Act::Fill { column, only_empty } => self.fill_clips(i, column, only_empty),
+            Act::Case(field, case) => {
+                let rows = if self.clip_on(&self.rows[i]) { self.checked() } else { vec![i] };
+                self.case_rows(&rows, field, case);
+            }
+            Act::Revert => self.revert_rows(&[i]),
+            Act::Remove => {
+                self.selected = [i].into();
+                self.remove_rows();
+            }
         }
     }
 }
@@ -514,6 +647,123 @@ mod tests {
             a.sort_clips_by(c);
             assert_eq!((a.rows.len(), a.sort), (n, None));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_menu_works_on_checked_songs() {
+        let (dir, _) = crate::tags::tests::samples("menu");
+        let (ctx, mut a) = crate::app::tests::app_in(&dir);
+        a.page = Page::Clips;
+        let n = a.rows.len();
+        for (i, r) in a.rows.iter_mut().enumerate() {
+            for (f, v) in [(fields::TITLE, format!("lied {i}")), (fields::ARTIST, "band".into()), (fields::GENRE, if i == 1 { "Pop" } else { "" }.into()), (fields::FILM, String::new())] {
+                r.values[f] = v;
+            }
+        }
+        a.rows[0].values[fields::GENRE] = "Schlager".into();
+        for i in 0..4 {
+            a.mark_clip(i, false);
+        }
+        let mut time = 1.0;
+        let mut click = |a: &mut App, text: &str, button: PointerButton| {
+            let pos = (0..4).filter_map(|_| frame(&ctx, a, &mut time, Vec::new(), text)).last().unwrap_or_else(|| panic!("{text} is not shown"));
+            let press = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+            for events in [vec![Event::PointerMoved(pos)], vec![press(true)], vec![press(false)], vec![], vec![]] {
+                frame(&ctx, a, &mut time, events, "");
+            }
+        };
+        let genres = |a: &App| a.rows.iter().take(5).map(|r| r.values[fields::GENRE].clone()).collect::<Vec<_>>();
+        // What is there already stays, and unchecked songs too.
+        click(&mut a, "Schlager", PointerButton::Secondary);
+        click(&mut a, "„Schlager“ nur eintragen, wo es fehlt", PointerButton::Primary);
+        assert_eq!(genres(&a), ["Schlager", "Pop", "Schlager", "Schlager", ""]);
+        click(&mut a, "Pop", PointerButton::Secondary);
+        click(&mut a, "„Pop“ bei allen angekreuzten eintragen (4)", PointerButton::Primary);
+        assert_eq!(genres(&a), ["Pop", "Pop", "Pop", "Pop", ""]);
+        assert!(a.status.starts_with("3 "), "{}", a.status);
+        // A checked song stands for all of them, another one for itself.
+        let titles = |a: &App| a.rows.iter().take(6).map(|r| r.values[fields::TITLE].clone()).collect::<Vec<_>>();
+        a.clip_act(&ctx, 1, Act::Case(fields::TITLE, Case::Proper));
+        a.clip_act(&ctx, 5, Act::Case(fields::TITLE, Case::Upper));
+        assert_eq!(titles(&a), ["Lied 0", "Lied 1", "Lied 2", "Lied 3", "lied 4", "LIED 5"]);
+        // The steps for tidying run on the checked ones only.
+        a.s.workflow = vec![text::Task { active: true, step: text::Step::Matrix { table: "ied;IED".into() }, fields: vec![fields::TITLE] }];
+        click(&mut a, "🔧 Werkzeuge", PointerButton::Primary);
+        click(&mut a, "Texte aufräumen …", PointerButton::Primary);
+        assert!(matches!(a.dialog, Some(Dialog::Workflow)));
+        click(&mut a, "▶ Auf angekreuzte Lieder anwenden (4)", PointerButton::Primary);
+        assert_eq!(titles(&a), ["LIED 0", "LIED 1", "LIED 2", "LIED 3", "lied 4", "LIED 5"]);
+        a.dialog = None;
+        // The same from the toolbar, one menu inside the other.
+        let artists = |a: &App| a.rows.iter().take(5).map(|r| r.values[fields::ARTIST].clone()).collect::<Vec<_>>();
+        click(&mut a, "🔧 Werkzeuge", PointerButton::Primary);
+        click(&mut a, "Schreibweise der angekreuzten (4)", PointerButton::Primary);
+        click(&mut a, fields::FIELDS[fields::ARTIST].name(), PointerButton::Primary);
+        click(&mut a, Case::Upper.name(), PointerButton::Primary);
+        assert_eq!(artists(&a), ["BAND", "BAND", "BAND", "BAND", "band"]);
+        click(&mut a, "LIED 2", PointerButton::Secondary);
+        click(&mut a, "Änderungen an diesem Lied verwerfen", PointerButton::Primary);
+        assert!(!a.rows[2].tags_changed() && a.rows[1].tags_changed());
+        click(&mut a, "LIED 1", PointerButton::Secondary);
+        click(&mut a, "Aus der Liste nehmen", PointerButton::Primary);
+        assert_eq!((a.rows.len(), a.rows[1].tags_changed(), a.checked().len()), (n - 1, false, 3));
+        // The year goes where the list shows it.
+        for (year, first) in [("2004", "1982"), ("1999", "")] {
+            let r = if first.is_empty() { 3 } else { 0 };
+            (a.rows[r].values[fields::YEAR], a.rows[r].values[fields::ORIGINAL_YEAR]) = (year.into(), first.into());
+        }
+        a.mark_clips(true);
+        a.fill_clips(3, ClipColumn::Year, false);
+        assert_eq!((a.rows[0].year(), a.rows[0].values[fields::YEAR].as_str()), ("1999", "2004"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shift_checks_a_range() {
+        let (dir, _) = crate::tags::tests::samples("ranged");
+        let (ctx, mut a) = crate::app::tests::app_in(&dir);
+        a.page = Page::Clips;
+        let n = a.rows.len();
+        assert!(n >= 7);
+        for (i, r) in a.rows.iter_mut().enumerate() {
+            r.values[fields::TITLE] = format!("Lied {i}");
+        }
+        let mut time = 1.0;
+        let mut click = |a: &mut App, row: usize, shift: bool| {
+            // The boxes are in the first column, three columns before the start.
+            // The list moves down when the tools above it need a second line.
+            let mut at = |text: &str| (0..4).filter_map(|_| frame(&ctx, a, &mut time, Vec::new(), text)).last().expect("it is shown");
+            let pos = egui::pos2(at("Beginn").x - 105.0, at(&format!("Lied {row}")).y);
+            let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+            for events in [vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![Event::ModifiersChanged(Default::default())]] {
+                frame(&ctx, a, &mut time, events, "");
+            }
+        };
+        let on = |a: &App| (0..n).filter(|&i| a.clip_on(&a.rows[i])).collect::<Vec<_>>();
+        click(&mut a, 4, false);
+        assert_eq!(on(&a), [4]);
+        // Upwards and downwards, always on from the last one.
+        click(&mut a, 2, true);
+        assert_eq!(on(&a), [2, 3, 4]);
+        click(&mut a, 6, true);
+        assert_eq!(on(&a), [2, 3, 4, 5, 6]);
+        // The same way they are unchecked.
+        click(&mut a, 3, false);
+        click(&mut a, 5, true);
+        assert_eq!(on(&a), [2, 6]);
+        // Without a beginning only the one that was clicked changes.
+        a.mark_clips(false);
+        click(&mut a, 4, true);
+        assert_eq!(on(&a), [4]);
+        // The range follows the order on the screen.
+        let last = a.rows[4].data.path.clone();
+        a.sort_clips_by(ClipColumn::Field(fields::TITLE));
+        a.sort_clips_by(ClipColumn::Field(fields::TITLE));
+        assert_eq!(a.rows[n - 5].data.path, last);
+        a.mark_clip(n - 1, true);
+        assert_eq!(on(&a), (n - 5..n).collect::<Vec<_>>());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

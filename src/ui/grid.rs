@@ -209,12 +209,8 @@ impl App {
             Act::Case(c) => self.change_case(c),
             Act::Fill => self.fill_selection(),
             Act::Revert => {
-                for i in self.chosen() {
-                    let (skip, check, extras) = (self.rows[i].skip, self.rows[i].check.take(), std::mem::take(&mut self.rows[i].extras));
-                    self.rows[i] = Row::new(self.rows[i].data.clone());
-                    (self.rows[i].skip, self.rows[i].check, self.rows[i].extras) = (skip, check, extras);
-                }
-                self.number_rows();
+                let rows = self.chosen();
+                self.revert_rows(&rows);
             }
             Act::Remove => self.remove_rows(),
             Act::Trash => {

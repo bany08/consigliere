@@ -129,7 +129,7 @@ fn tools() -> Value {
         {
             "name": "propose_details",
             "title": "Propose artist, title, year, categories, film or album",
-            "description": "Proposes better values for one song. Give only the values that should change. If sources disagree or several values are plausible, call this again with the other one: both are shown side by side, the last one on top. If you have checked the song and the present values are right, give none of them and say so in \"reason\". Year, film and album need a \"source\". The user decides in Consigliere.",
+            "description": "Proposes better values for one song. Give only the values that should change. If sources disagree or several values are plausible, call this again with the other one: both are shown side by side, the last one on top. If the song never appeared on a regular album, only as a single or shellac record, and its present album is a sampler, propose \"no_album\": true. If you have checked the song and the present values are right, give none of them and say so in \"reason\". Year, film, album and no_album need a \"source\". The user decides in Consigliere.",
             "inputSchema": {"type": "object", "additionalProperties": false, "required": ["song", "reason"], "properties": {
                 "song": song,
                 "artist": {"type": "string", "description": "Artist as on the original release"},
@@ -137,12 +137,13 @@ fn tools() -> Value {
                 "year": {"type": "integer", "description": "Year of the first release of this song by this artist"},
                 "categories": {"type": "array", "minItems": 1, "maxItems": MOST_CATEGORIES, "items": {"type": "string"}, "description": "All categories the song should have in the quiz, including present ones to keep, the most important first. Prefer the spelling of categories_in_use. No decades, the quiz takes them from the year."},
                 "film": {"type": "string", "description": "Film, series or musical the song was made for or became known by; only the name"},
-                "album": {"type": "string", "description": "Album the original recording first appeared on; no sampler. For songs whose present album is a sampler."},
+                "album": {"type": "string", "description": "Album the original recording first appeared on; no sampler. For songs whose present album is a sampler. Not for songs that came out as a single only, see no_album."},
                 "album_year": {"type": "integer", "description": "Year of the first release of that album. Required with an album."},
                 "track": {"type": "integer", "minimum": 1, "description": "Number of the song on that album, if known"},
                 "tracks": {"type": "integer", "minimum": 1, "description": "How many songs that album has, if known"},
+                "no_album": {"type": "boolean", "description": "true proposes to empty the album field, because the song came out as a single or shellac record only and the present album is a sampler. Year and track number stay. Not together with album, album_year, track or tracks. An empty text in \"album\" does not do this."},
                 "reason": {"type": "string", "description": "One short sentence for the user, up to 300 characters"},
-                "source": {"type": "string", "description": "Link to the page that shows it (http or https). Required with a year, film or album."}
+                "source": {"type": "string", "description": "Link to the page that shows it (http or https). Required with a year, film, album or no_album."}
             }},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
         },
@@ -241,6 +242,9 @@ fn entry(n: usize, s: &Song, ideas: &[Option<Idea>]) -> Value {
                         d[k] = json!(v);
                     }
                 }
+                if more.no_album {
+                    d["no_album"] = json!(true);
+                }
                 json!({"details": d, "reason": reason})
             }
             Idea::Cover { image, .. } => json!({"cover": image}),
@@ -335,15 +339,27 @@ fn original(args: &Value) -> Result<Option<Original>, String> {
     Ok(Some(Original { title, year: album_year.ok_or("\"album\" needs \"album_year\".")?, track }))
 }
 
+/// Whether the album is to be emptied. It must be said clearly, an empty text could be an oversight.
+fn no_album(args: &Value) -> Result<bool, String> {
+    match &args["no_album"] {
+        Value::Null | Value::Bool(false) => Ok(false),
+        Value::Bool(true) if ["album", "album_year", "track", "tracks"].iter().any(|k| !args[*k].is_null()) => {
+            Err("\"no_album\" empties the album, so \"album\", \"album_year\", \"track\" and \"tracks\" must be left out.".into())
+        }
+        Value::Bool(true) => Ok(true),
+        _ => Err("\"no_album\" must be true or false.".into()),
+    }
+}
+
 fn propose_details(folder: &Path, args: &Value) -> Result<String, String> {
     let b = shared(folder)?;
     let song = song_of(&b, args)?;
     let year = year(args, "year")?;
     let reason = text(args, "reason", LONGEST_REASON)?.ok_or("\"reason\" is missing.")?;
     let source = link(args)?;
-    let mut more = More { genre: genre(args)?, film: text(args, "film", LONGEST_NAME)?, album: original(args)? };
-    if source.is_empty() && (year.is_some() || more.film.is_some() || more.album.is_some()) {
-        return Err("A year, a film and an album need a \"source\".".into());
+    let mut more = More { genre: genre(args)?, film: text(args, "film", LONGEST_NAME)?, album: original(args)?, no_album: no_album(args)? };
+    if source.is_empty() && (year.is_some() || more.film.is_some() || more.album.is_some() || more.no_album) {
+        return Err("A year, a film, an album and \"no_album\" need a \"source\".".into());
     }
     let s = &b.songs[song];
     let mut proposals = [text(args, "artist", LONGEST_NAME)?, text(args, "title", LONGEST_NAME)?, year];
@@ -353,7 +369,12 @@ fn propose_details(folder: &Path, args: &Value) -> Result<String, String> {
     more.genre.take_if(|g| categories(g).eq(categories(&s.genre)));
     more.film.take_if(|f| *f == s.film);
     more.album.take_if(|a| a.title == s.album);
+    let empty_already = more.no_album && s.album.trim().is_empty();
+    more.no_album &= !empty_already;
     let any = proposals.iter().any(Option::is_some) || !more.is_empty();
+    if empty_already && !any {
+        return Ok("The album is empty already, so nothing was proposed.".into());
+    }
     share::add_idea(folder, &b, &Idea::Details { song, proposals, more, reason, source })?;
     Ok(if any { "Shown to the user, who decides." } else { "Noted: the present values are right." }.into())
 }
@@ -444,7 +465,7 @@ mod tests {
     fn songs_are_told_and_proposals_checked() {
         let f = share::tests::folder("tools");
         assert!(tool(&f, "list_songs", json!({})).unwrap_err().contains("Für Claude freigeben"));
-        let song = |n: usize| Song { path: format!("/geheim/{n}.mp3").into(), active: n != 1, artist: "Band".into(), title: format!("Lied {n}"), year: "2004".into(), verdict: if n % 2 == 0 { "fits" } else { "doubtful" }.into(), ..Default::default() };
+        let song = |n: usize| Song { path: format!("/geheim/{n}.mp3").into(), active: n != 1, artist: "Band".into(), title: format!("Lied {n}"), album: if n == 0 { "Hits" } else { "" }.into(), year: "2004".into(), verdict: if n % 2 == 0 { "fits" } else { "doubtful" }.into(), ..Default::default() };
         let b = Batch { id: "x".into(), language: "German".into(), songs: (0..50).map(song).collect(), done: Vec::new() };
         std::fs::write(f.join("songs.json"), serde_json::to_vec(&b).unwrap()).unwrap();
 
@@ -460,7 +481,10 @@ mod tests {
             json!({"song": 0, "reason": "x", "year": 1982}), json!({"song": 0, "reason": "x", "source": "file:///x"}), json!({"song": 0, "reason": "x", "title": "x".repeat(201)}),
             json!({"song": 0, "reason": "x", "film": "Rocky III"}), json!({"song": 0, "reason": "x", "album": "A", "source": "https://x"}), json!({"song": 0, "reason": "x", "album_year": 1982, "source": "https://x"}),
             json!({"song": 0, "reason": "x", "album": "A", "album_year": 1982, "track": 5, "tracks": 3, "source": "https://x"}), json!({"song": 0, "reason": "x", "categories": "Rock"}),
-            json!({"song": 0, "reason": "x", "categories": ["Rock, Pop"]}), json!({"song": 0, "reason": "x", "categories": ["a", "b", "c", "d", "e", "f", "g"]}),
+            json!({"song": 0, "reason": "x", "categories": ["Rock, Pop"]}),
+            json!({"song": 0, "reason": "x", "no_album": true}), json!({"song": 0, "reason": "x", "no_album": "ja", "source": "https://x"}),
+            json!({"song": 0, "reason": "x", "no_album": true, "album": "A", "album_year": 1982, "source": "https://x"}), json!({"song": 0, "reason": "x", "no_album": true, "album_year": 1982, "source": "https://x"}),
+            json!({"song": 0, "reason": "x", "no_album": true, "track": 1, "source": "https://x"}), json!({"song": 0, "reason": "x", "no_album": true, "tracks": 9, "source": "https://x"}), json!({"song": 0, "reason": "x", "categories": ["a", "b", "c", "d", "e", "f", "g"]}),
         ] {
             assert!(tool(&f, "propose_details", bad.clone()).is_err(), "{bad}");
         }
@@ -484,11 +508,21 @@ mod tests {
         tool(&f, "propose_details", more).unwrap();
         let ideas = share::load_ideas(&f, &b).unwrap();
         let album = Original { title: "Platte".into(), year: "1982".into(), track: Some((1, 0)) };
-        assert!(matches!(&ideas[3], Some(Idea::Details { more, .. }) if *more == More { genre: Some("Rock, Film".into()), film: Some("Rocky III".into()), album: Some(album) }), "{:?}", ideas[3]);
+        assert!(matches!(&ideas[3], Some(Idea::Details { more, .. }) if *more == More { genre: Some("Rock, Film".into()), film: Some("Rocky III".into()), album: Some(album), no_album: false }), "{:?}", ideas[3]);
         assert_eq!(page(json!({}))["songs"][0]["already_proposed"].as_array().unwrap().len(), 4);
+        // Emptying the album: only where there is one.
+        let single = |n: usize| tool(&f, "propose_details", json!({"song": n, "reason": "Nur Single", "no_album": true, "source": "https://x"})).unwrap();
+        assert!(single(2).contains("empty already") && page(json!({}))["songs"][1]["already_proposed"].is_null());
+        assert!(single(0).contains("Shown"));
+        let last = share::load_ideas(&f, &b).unwrap().pop().unwrap();
+        assert!(matches!(&last, Some(Idea::Details { more, .. }) if *more == More { no_album: true, ..Default::default() } && !more.is_empty()), "{last:?}");
+        assert_eq!(page(json!({}))["songs"][0]["already_proposed"][4], json!({"details": {"no_album": true}, "reason": "Nur Single"}));
         // Lines of older versions know nothing of the additions.
         let old: Idea = serde_json::from_str(r#"{"details":{"song":0,"proposals":[null,null,"1982"],"reason":"x","source":""}}"#).unwrap();
         assert!(matches!(old, Idea::Details { more, .. } if more.is_empty()));
+        // Nor do those of 0.7 know that an album can be emptied.
+        let old: Idea = serde_json::from_str(r#"{"details":{"song":0,"proposals":[null,null,null],"more":{"genre":null,"film":"F","album":null},"reason":"x","source":""}}"#).unwrap();
+        assert!(matches!(old, Idea::Details { more, .. } if more == More { film: Some("F".into()), ..Default::default() }));
         std::fs::remove_dir_all(f).unwrap();
     }
 }

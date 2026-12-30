@@ -129,7 +129,8 @@ lassen sich merken. Der Filter gilt auch für **Ordner umbauen**.
 ## Ausschnitte für ein Musik-Ratespiel
 
 1. Links den Ordner mit der Musik anklicken und oben **✂ Ausschnitte** wählen.
-2. Die gewünschten Lieder ankreuzen, oder **Alle ankreuzen**.
+2. Die gewünschten Lieder ankreuzen, oder **Alle ankreuzen**. Für einen ganzen Bereich das erste Häkchen setzen und das
+   letzte mit gedrückter Umschalttaste anklicken; genauso lassen sich Häkchen wieder entfernen.
 3. **🌐 Angaben suchen und prüfen** schlägt das Jahr der ersten Veröffentlichung, fehlende Genres und Filme vor.
    Titel und Künstler müssen dafür ausgefüllt sein. Übernommen wird nur, was man anklickt, siehe unten.
 4. Mit ▶ in den Ausschnitt hineinhören und bei Bedarf Beginn und Länge ändern.
@@ -140,7 +141,12 @@ angekreuzten Lieder nach oben. **Bild** und **Infos** zeigen, ob ein Titelbild u
 ein Klick öffnet sie zum Ändern, und ein Klick auf die Überschrift holt die Lieder ohne nach oben. In dieser Reihenfolge werden die Ausschnitte auch nummeriert.
 
 Bei einzelnen Liedern hilft 🔎 weiter, siehe unten. **Aktualisieren** gibt es auch hier: Es schreibt geänderte Angaben in die
-Musikdateien.
+Musikdateien, **Rückgängig** nimmt das wieder zurück.
+
+Ein **Rechtsklick** auf ein Lied öffnet ein Menü. Auf Künstler, Jahr, Film/Serie oder Genre überträgt es den Wert auf alle
+angekreuzten Lieder, auf Wunsch nur dorthin, wo er fehlt, und es ändert die Schreibweise. Außerdem spielt es das ganze Lied, zeigt den Ordner,
+öffnet alle Tags, verwirft Änderungen oder nimmt das Lied aus der Liste. Unter **🔧 Werkzeuge** stehen **Texte aufräumen**,
+**Schreibweise** und **Filme am Album erkennen**.
 
 Vorgegeben sind 20 Sekunden ab 0:30, sanft ein- und ausgeblendet. Die Dateinamen können aus Künstler und
 Titel bestehen oder nur aus einer Nummer, die nichts verrät. Die Lieder selbst werden dabei nicht verändert; nur der
@@ -241,7 +247,7 @@ Was gesucht wird, lässt sich oben ankreuzen:
 - Gemeint ist das Jahr der ersten Veröffentlichung. Ein anderes wird als „Originaljahr“ vorgeschlagen, das Jahr des Albums
   bleibt.
 - Ein Doppelklick auf Künstler, Titel, Jahr, Genre, Film oder Album ändert den Wert gleich im Fenster: Eingabe übernimmt, Esc
-  verwirft. Ist ein Lied nur als Single erschienen, das Album einfach leeren; Jahr und Tracknummer bleiben dabei, wie sie sind.
+  verwirft. Ist ein Lied nur als Single erschienen, leert ✖ neben dem Album das Feld; Jahr und Tracknummer bleiben dabei, wie sie sind.
 - Die Ergebnisse stehen auch in der Spalte „Prüfung“ und gelten, bis der Ordner neu eingelesen wird.
 
 ### Claude mithelfen lassen
@@ -263,7 +269,8 @@ wird, entscheidet man in Consigliere.
    sind.
 3. Claude bitten, zum Beispiel: „Sieh dir die Lieder an, die ich in Consigliere freigegeben habe. Prüfe Künstler, Titel und
    Jahr der unklaren. Schlage Kategorien, Film oder Serie, das Originalalbum und Titelbilder vor, wo sie fehlen oder von
-   einem Sampler stammen, und zu jedem Lied ein bis zwei interessante Infos.“
+   einem Sampler stammen. Erschien ein Lied nur als Single, schlage vor, das Album zu leeren. Ergänze zu jedem Lied ein bis
+   zwei interessante Infos.“
 4. Bei geöffnetem Consigliere erscheinen die Vorschläge nach wenigen Sekunden, sonst beim nächsten Start. Künstler, Titel,
    Jahr, Genre, Film/Serie und Album stehen als Vorschlag in der Liste, neue Infos hinter 💡 neben dem Lied. Dort lassen sie
    sich übernehmen oder verwerfen.
@@ -275,6 +282,7 @@ wird, entscheidet man in Consigliere.
   freigegebenen Liedern schon gibt.
 - Mit dem **Album** kommt auch dessen Jahr. Track, Disc und Albumkünstler werden angepasst, falls sie ausgefüllt sind. Das
   Jahr fürs Quiz wird dadurch nie später.
+- Erschien ein Lied nur als Single, kann Claude **Album leeren (nur Single)** vorschlagen. Dabei ändert sich nur der Albumname.
 - Claude sieht von jedem freigegebenen Lied Dateiname, Künstler, Titel, Jahr, Album, Genre, Film/Serie, ob ein Titelbild da
   ist, das Ergebnis der Prüfung und die eigenen Infos. Diese Angaben gehen an Anthropic. Die Musik und die Ordner bekommt Claude nicht.
 - Der Server kann keine Musikdateien lesen oder ändern. **Freigabe beenden** nimmt Claude den Zugriff wieder.

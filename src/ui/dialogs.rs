@@ -393,11 +393,34 @@ impl App {
     }
 
     fn workflow(&mut self, ui: &mut Ui) -> bool {
-        let hint = tr(
-            "Diese Regeln laufen bei „Übernehmen“ (F5) von oben nach unten über die gewählten Felder.",
-            "\"Apply\" (F5) runs these steps from top to bottom on the chosen fields.",
-        );
+        let clips = self.page == crate::app::Page::Clips;
+        let hint = if clips {
+            tr(
+                "Diese Regeln laufen von oben nach unten über die gewählten Felder der angekreuzten Lieder. Dieselben Regeln gelten unter „Bearbeiten“.",
+                "These steps run from top to bottom on the chosen fields of the checked songs. The same steps are used under \"Edit\".",
+            )
+        } else {
+            tr(
+                "Diese Regeln laufen bei „Übernehmen“ (F5) von oben nach unten über die gewählten Felder.",
+                "\"Apply\" (F5) runs these steps from top to bottom on the chosen fields.",
+            )
+        };
         ui.add(egui::Label::new(hint).wrap());
+        if clips {
+            // On this page nothing else runs them.
+            egui::Panel::bottom("tidy checked").show(ui, |ui| {
+                ui.add_space(4.0);
+                let rows = self.checked();
+                let ready = !rows.is_empty() && self.s.workflow.iter().any(|t| t.active) && !self.busy();
+                let button = egui::Button::new(format!("▶ {} ({})", tr("Auf angekreuzte Lieder anwenden", "Apply to checked songs"), rows.len()));
+                if ui.add_enabled(ready, button).on_disabled_hover_text(tr("Nötig sind eine eingeschaltete Regel und ein angekreuztes Lied", "This needs a step that is switched on and a checked song")).clicked() {
+                    self.tidy_rows(&rows);
+                }
+                if !self.status.is_empty() {
+                    ui.label(RichText::new(&self.status).weak());
+                }
+            });
+        }
         ui.horizontal(|ui| {
             for step in [Step::Matrix { table: String::new() }, Step::Case { case: Case::Proper }, Step::Parenthesis { pair: "()".into() }, Step::Range { from: 1, len: 1 }] {
                 if ui.button(format!("➕ {}", step.name())).clicked() {
